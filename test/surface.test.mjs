@@ -43,9 +43,11 @@ const check = async (label, fn) => {
 // renderSkill（pre-step 的 /name 注入，不记加载态）/ loadSkill（gate_load 的技能分支）。
 // 工单 15 加的三个 MCP 口：startMcp（启动自挂）/ reapplyAll（挂/卸后刷新全部 agent）/
 // mcpManager（HTTP 层读写服务器清单；manager 自己只暴露 mount/unmount/update/list/state/disposeAll）。
-// 0.4.0 加的四个增量口：deltaTextFor（本次要投递的签名）/ indexTextFor（尾部索引行）/
-// loadedBlockFor（按名子集渲染声明块）/ 其余不变。
-const ANY = new Set(["attach", "listAgents", "restrictionState", "snapshot", "capabilityView", "knownNames", "canInvoke", "loadedTextFor", "loadedBlockFor", "deltaTextFor", "indexTextFor", "planSections", "reapply", "reapplyAll", "isApplying", "load", "callThrough", "catalogFor", "searchEntries", "rememberSkills", "recordSections", "refreshSkills", "ensureSkills", "skillSections", "renderSkill", "loadSkill", "release", "releaseAll", "startMcp", "mcpManager"]);
+// 票 04 收窄后的声明口：loadedTextFor（全量声明快照，纯渲染、不记账）+
+// tailCoordinator（唯一的投递与记账点，pre-step 从它取，不再自己拼文本）。
+// 旧的 loadedBlockFor / deltaTextFor / indexTextFor 已删除 —— 三份实现各自记账，
+// 正是「声明了两遍、记账在两处」的根因。
+const ANY = new Set(["attach", "listAgents", "restrictionState", "snapshot", "capabilityView", "knownNames", "canInvoke", "loadedTextFor", "tailCoordinator", "planSections", "reapply", "reapplyAll", "isApplying", "load", "callThrough", "catalogFor", "searchEntries", "rememberSkills", "recordSections", "refreshSkills", "ensureSkills", "skillSections", "renderSkill", "loadSkill", "release", "releaseAll", "startMcp", "mcpManager"]);
 
 await check("公开面恰好是这组能力：内部表与内部函数一个都不外露", async () => {
   const host = makeHost({ names: NAMES });
@@ -89,7 +91,8 @@ await check("listAgents 按最近活过排序，并回报 id 与 touchedAt", asy
 
 await check("内部条目里的字段不再被外部模块读到", async () => {
   // 外部模块只该通过能力成员与快照交互：出现 entry.xxx / .entries 就是越界。
-  const outside = ["lib/server.js", "lib/proxy.js", "lib/index.js", "lib/sections.js", "lib/prestep.js"];
+  // 三个新模块（已加载态 / 声明渲染 / 尾块协调）通过公开成员接入，不得摸内部条目表。
+  const outside = ["lib/server.js", "lib/proxy.js", "lib/index.js", "lib/sections.js", "lib/prestep.js", "lib/loaded-state.js", "lib/declaration.js", "lib/tail.js"];
   for (const rel of outside) {
     const source = read(rel);
     assert.equal(/gate\.entries\b/.test(source), false, rel + " 还在摸内部条目表");

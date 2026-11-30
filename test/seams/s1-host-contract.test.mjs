@@ -30,6 +30,9 @@ import { createGate } from "../../lib/gate.js";
 import { apply as applyGatePlugin } from "../../lib/index.js";
 import { resolvePolicy } from "../../lib/policy.js";
 import { mountTailGate } from "../../lib/prestep.js";
+import { createLoadedState } from "../../lib/loaded-state.js";
+import { createDeclarationRenderer } from "../../lib/declaration.js";
+import { createTailCoordinator, isLoadedMessage, isTailMessage } from "../../lib/tail.js";
 import { registerGateTools } from "../../lib/proxy.js";
 import {
   DEFECT_COUNT,
@@ -42,7 +45,7 @@ import {
   terms,
   validateRegistry,
 } from "./defect-registry.mjs";
-import { REPO_ROOT, expectRed, loadMutated, cleanupMutations } from "./mutation.mjs";
+import { REPO_ROOT, expectRed, cleanupMutations } from "./mutation.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const results = [];
@@ -55,7 +58,6 @@ const check = async (label, fn) => {
   }
 };
 const lastRow = (rows) => rows[rows.length - 1];
-const L = (lines) => lines.join("\n");
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 六条宿主事实的契约审计（正例与变异共用同一份断言 —— 变异时必须原样变红）
@@ -226,7 +228,14 @@ async function auditOnion({ makeHost: make }) {
   assert.match(out.system, /\[section-B\]/);
 }
 
-/** 事实四：会话表面 + 尾块自愈（FG-3 / FG-6）。 */
+/**
+ * 事实四：会话表面 + 声明/索引块自愈（FG-3 / FG-6）。
+ *
+ * 票 04 后这里只有一条投递路径：pre-step 的 TailCoordinator。它把「已加载但还没声明」的
+ * 能力合并成 1 条受保护的 `<gate-loaded>` user 消息（并当场记账 emitted）；活跃上下文
+ * 一旦覆盖齐全就完全不再注入，只有表面被折叠后才补发 `<gate-tail>` 索引。
+ * 所以本夹具改用真的 coordinator（三模块原样接入），不再喂一个只会吐字符串的假 gate。
+ */
 async function auditSessionSurface({ makeHost: make, mountTailGate: mount }) {
   const host = make();
   const store = host.attachSession(host.agent, {
@@ -244,29 +253,74 @@ async function auditSessionSurface({ makeHost: make, mountTailGate: mount }) {
   assert.equal(store.locate((row) => row.text === "第二句").id, 2);
   assert.equal(store.locate((row) => row.text === "没有这一句"), undefined);
 
-  // 尾块：正文不变不追加；表面存在时复用判断生效；内容变化只追加一条且在末尾。
+  // 一条投递路径：pending 的加载项由 pre-step 合并成一条声明块，紧跟着不再补索引。
   const tailHost = make({ session: true });
-  let text = "TAIL-1：你这轮可用工具见索引行。";
-  const gate = { indexTextFor: () => text, loadedTextFor: () => text };
+  const loadedState = createLoadedState();
+  const renderer = createDeclarationRenderer({ freeze: () => true });
+  const coordinator = createTailCoordinator({
+    loadedState,
+    renderer,
+    freeze: () => true,
+    resolveTool: (name) => ({
+      name,
+      description: "S1 假工具",
+      parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+    }),
+  });
+  const gate = { tailCoordinator: () => coordinator };
   mount({ ctx: tailHost.rootCtx, gate, policy: { enabled: true } });
-  const first = await tailHost.preStep({ kind: "enter", messages: [] }, tailHost.agent, []);
-  assert.equal(first.messages.length, 1, "首次必须追加一条尾块");
-  assert.equal(first.messages[0].source.kind, "gate-tail", "尾块来源必须由构造入口打标（FG-6：不得自拼）");
-  assert.match(first.messages[0].id, /^gate-tail-/, "退化构造的确定性标识");
-  const surface = tailHost.sessionOf(tailHost.agent);
-  assert.equal(surface.count(), 1, "宿主把 pre-step 返回的消息追加进表面");
+  const agent = tailHost.agent;
 
-  const second = await tailHost.preStep({ kind: "enter", messages: [] }, tailHost.agent, []);
-  assert.equal(second.messages.length, 0, "正文不变时不得再追加（删掉 known===text 分支这里必红）");
+  loadedState.markLoaded(agent, ["s1_declared_a", "s1_declared_b"]);
+  const first = await tailHost.preStep({ kind: "enter", messages: [] }, agent, []);
+  assert.equal(first.messages.length, 1, "首次必须把待声明项合并成一条（不是每条一项）");
+  assert.equal(isLoadedMessage(first.messages[0]), true, "合并块必须是声明块（FG-6：来源由构造入口打标）");
+  assert.equal(first.messages[0].source.kind, "gate-loaded", "声明块来源必须由构造入口打标（不得自拼）");
+  assert.match(first.messages[0].id, /^gate-loaded-/, "退化构造的确定性标识");
+  assert.ok(textOf(first.messages[0]).includes("- s1_declared_a({ q: string })"), textOf(first.messages[0]));
+  const surface = tailHost.sessionOf(agent);
+  assert.equal(surface.count(), 1, "宿主把 pre-step 返回的消息追加进表面");
+  assert.equal(isTailMessage(first.messages[0]), false, "活跃上下文已覆盖时不得再补索引块");
+
+  const second = await tailHost.preStep({ kind: "enter", messages: [] }, agent, []);
+  assert.equal(second.messages.length, 0, "同一份清单不得再声明一遍（删掉 markEmitted 这里必红）");
   assert.equal(surface.count(), 1);
 
-  text = "TAIL-2：可用工具变了。";
-  const third = await tailHost.preStep({ kind: "enter", messages: [] }, tailHost.agent, []);
-  assert.equal(third.messages.length, 1, "内容变化只追加一条");
-  assert.equal(surface.count(), 2);
-  assert.equal(surface.textOf(surface.ids().at(-1)), text, "追加必须落在末尾");
-  assert.equal(surface.locate((row) => row.text === text).id, surface.ids().at(-1));
+  // 只有表面被折叠（活动上下文里看不到声明块）时才补一条索引，且落在末尾。
+  surface.dispose();
+  const third = await tailHost.preStep({ kind: "enter", messages: [] }, agent, []);
+  assert.equal(third.messages.length, 1, "折叠后必须自愈一条索引块");
+  assert.equal(isTailMessage(third.messages[0]), true, "自愈只能是索引块，不得重发签名");
+  assert.match(third.messages[0].id, /^gate-tail-/, "索引块同样由构造入口生成标识");
+  assert.equal(surface.count(), 1);
+  assert.equal(surface.locate((row) => row.text === textOf(third.messages[0])).id, surface.ids().at(-1), "追加必须落在末尾");
+
+  const fourth = await tailHost.preStep({ kind: "enter", messages: [] }, agent, []);
+  assert.equal(fourth.messages.length, 0, "索引正文不变时不得重复追加");
+
+  // 新增一项：同一步里只声明新增的那一项（旧项已记账 emitted）；此时表面刚被折叠过，
+  // a/b 的签名确实不在活动上下文里，所以允许再带一条索引块 —— 但只允许一条。
+  loadedState.markLoaded(agent, ["s1_declared_c"]);
+  const fifth = await tailHost.preStep({ kind: "enter", messages: [] }, agent, []);
+  const declared = fifth.messages.filter(isLoadedMessage);
+  assert.equal(declared.length, 1, "新增一项必须再投递一次声明块：" + JSON.stringify(fifth.messages.map((m) => m.id)));
+  const fifthText = textOf(declared[0]);
+  assert.ok(fifthText.includes("- s1_declared_c({ q: string })"), fifthText);
+  assert.equal(fifthText.includes("s1_declared_a"), false, "已声明过的不许重复声明");
+  assert.equal(fifth.messages.filter(isTailMessage).length <= 1, true, "最多补一条索引块");
+
+  // 声明块重新进入活动上下文后再次收敛：下一步什么都不用追加。
+  const sixth = await tailHost.preStep({ kind: "enter", messages: [] }, agent, []);
+  assert.equal(sixth.messages.length, 0, "覆盖补齐后必须彻底安静（删掉 coverage 判据这里必红）");
 }
+
+/** 单段正文（本夹具只读 text 块）。 */
+const textOf = (message) => {
+  const content = message && message.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((block) => block && block.type === "text").map((block) => block.text).join("\n");
+};
 
 /** 事实五：撤销器生命周期（FG-4）。 */
 async function auditLifecycle({ makeHost: make }) {
@@ -664,75 +718,6 @@ await check("P0 实机回归：restrict 与 disposer 同步派发 tools/change �
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(host.activeTargets(agent).length, 0, "插件卸载后宿主侧不得残留任何限制句柄");
 });
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 删被测分支必须红（规格 §805：六条宿主事实 + 两条同源问题逐条定点验证）
-// ─────────────────────────────────────────────────────────────────────────────
-
-const broadcastBlock = L([
-  "        if (mode === DISPATCH_BROADCAST) {",
-  "          row.aborted = true;",
-  "          row.abortedAt = index;",
-  "          throw thrown;",
-  "        }",
-]);
-const sameTargetBlock = L([
-  "    if (existing !== undefined && existing.released !== true) {",
-  "      restrictionRow(\"noop\", agent, {",
-  "        reason: \"same-target\", shape: target.shape, names: target.names.slice(), handleId: existing.handleId,",
-  "      });",
-  "      return existing.handle;",
-  "    }",
-]);
-const handleIdentityBlock = L([
-  "    if (entry.released === true) {",
-  "      restrictionRow(\"lift-noop\", agent, { reason: \"already-released\", handleId: entry.handleId });",
-  "      return false;",
-  "    }",
-  "    if (own.get(entry.key) !== entry) {",
-  "      entry.released = true;",
-  "      restrictionRow(\"lift-noop\", agent, { reason: \"stale-handle\", handleId: entry.handleId });",
-  "      return false;",
-  "    }",
-]);
-const protectedBlock = L([
-  "      const hit = names.filter((name) => protectedNames.has(name));",
-  "      if (hit.length > 0) {",
-  "        const error = new Error(\"tools.restrict() refuses to strip protected tool \" + hit.join(\", \"));",
-  "        error.code = \"PROTECTED_TOOL\";",
-  "        error.protectedNames = hit;",
-  "        throw error;",
-  "      }",
-]);
-const onionBlock = L([
-  "        const handler = list[i];",
-  "        const inner = current;",
-  "        current = () => handler(assembly, { scope: agent }, inner);",
-]);
-const prestepDedupBlock = L([
-  "    if (known === text) {",
-  "      rememberTail(agent, text);",
-  "      return existing.length === 0 ? decision : { ...decision, messages: kept };",
-  "    }",
-]);
-
-const hostMutations = [
-  { audit: "dispatch", label: "广播不中断（逐监听者吞错继续）", run: () => auditDispatch(world), find: broadcastBlock },
-  { audit: "restriction-deny", label: "同形幂等短路被删（每次都重新施加）", run: () => auditRestrictionDeny(world), find: sameTargetBlock },
-  { audit: "handle-identity", label: "句柄身份校验被删（过期句柄仍能撤销别人的限制）", run: () => auditHandleIdentity(world), find: handleIdentityBlock },
-  { audit: "protected", label: "受保护名不再抛错（静默摘除）", run: () => auditProtected(world), find: protectedBlock },
-  { audit: "lifecycle", label: "dispose 不执行撤销器（泄漏不记账）", run: () => auditLifecycle(world), find: L(["        row.run();", "        disposed += 1;"]) },
-  { audit: "onion", label: "系统提示词装配不再串监听者（onion 循环被删）", run: () => auditOnion(world), find: onionBlock },
-];
-
-const auditTable = {
-  dispatch: (mod) => auditDispatch(mod),
-  "restriction-deny": (mod) => auditRestrictionDeny(mod),
-  "handle-identity": (mod) => auditHandleIdentity(mod),
-  protected: (mod) => auditProtected(mod),
-  lifecycle: (mod) => auditLifecycle(mod),
-  onion: (mod) => auditOnion(mod),
-};
 
 // 定点破坏（删分支必红）已迁到 scripts/verify-effectiveness.mjs 的 HF-1..HF-6；
 // S1 只保留六条宿主事实的 fixture 与正例断言，避免动态 import 撑爆 2s/文件预算。
