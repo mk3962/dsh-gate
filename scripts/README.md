@@ -10,6 +10,11 @@
 | `activate.cmd` | `install.ps1` 的双击包装（CRLF，失败回传非零退出码）。 |
 | `rollback.cmd` | `uninstall.ps1` 的双击包装（CRLF，失败回传非零退出码）。 |
 | `check-spec.mjs` | DSH 插件规范自检（入口文件 / BOM / patch 格式 / client externals / 策略示例），`npm run check`。 |
+| `verify-wsl-gate.mjs` | WSL2 验收流水线（票 03）：步骤 1 预检（发行版/二进制/profile/模型路由）→ 步骤 2 把 `dsh-gate-*.tgz` 装进 `gate-ptc` 与 `gate-accept` → 步骤 3 只改 billion-context **JSON 配置**（去 BOM、`protectedUserPatterns: ["<gate-loaded>"]`、摘掉失效的 `protectedTools` 里的 `gate_load`）→ 步骤 4 跑 `gate-ptc` 的 PTC 任务并断言「搜索→加载→调用」、活跃 `<gate-loaded>` 带签名且无全集索引、折叠前无 `<gate-tail>` → 步骤 5 跑 `gate-accept` 断言零注入。`--dry-run` 只打印命令与检查计划（`--probe` 额外跑只读预检），对宿主只读：不重启服务、不 `wsl --shutdown`、不改注册表。 |
+
+## verify-wsl-gate.mjs 的断言来源
+
+会话存档 `~/.dsh/sessions/<cwd 编码>/session-<uuid>/session.v4.jsonl.zstd` 是唯一能证明「模型到底看到了什么」的地方，但它是**多帧 zstd**，node 的 `zlib.zstdDecompressSync` 只解第一帧，所以流水线用 `zstd -dc` CLI 解码。重建活跃表面时以 `surfaceOp` 为准：`"append"` 入表面，`{"op":"replace","startSeq":n,"endSeq":m}` 是折叠（billion-context 压缩），被覆盖的 seq 移出表面。`scripts/wsl/session-assert.cjs` 与 `scripts/wsl/billion-config.cjs` 是两个纯函数式辅助脚本，可在 WSL 里单独重放，用于复核单条断言或修配置。
 
 ## 口径
 

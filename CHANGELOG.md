@@ -2,6 +2,38 @@
 
 本项目遵循语义化版本；0.6.0 是「全量缺陷整改 + 架构深化」的收口版本。
 
+## [0.9.0] — 2026-11-30
+
+0.9.0 完成 **`<gate-loaded>` / `<gate-tail>` 双通道拆责与已加载态三模块重构**，修复 PTC 冻结模式下工具/技能声明与尾注自愈耦合导致的重复注入与上下文膨胀问题，并同步补齐护栏识别、上下文保护配置与 WSL 实机验收链路。
+
+### 一、标签与通道拆责（`<gate-loaded>` / `<gate-tail>`）
+
+- **职责分离**：`<gate-loaded>`（`source.kind = "gate-loaded"`）专职承载单轮新加载的工具声明与技能正文，随增量对话自然沉淀；`<gate-tail>`（`source.kind = "gate-tail"`）专职承载折叠/截断或热会话重启后的索引自愈，不再无条件注入。
+- **活跃表面全覆盖抑制**：在 `agent/pre-step` 扫描 `session.surface.nodes` 内的活跃 `<gate-loaded>` 与 `<gate-tail>` 消息；当所有可声明的已加载能力均已被活跃声明覆盖时，完全抑制 `<gate-tail>` 注入（零冗余消息）。
+
+### 二、已加载态三模块重构
+
+- **`lib/loaded-state.js`**：收敛 per-agent 已加载集合（tools / skills）与 `emitted` 投递记账状态，统一生命周期与状态快照。
+- **`lib/declaration.js`**：纯函数渲染 `<gate-loaded>` 声明块与 `<gate-tail>` 索引块，并从活跃声明中提取已覆盖能力名集合。
+- **`lib/tail.js`**：收敛为 `pre-step` 声明协调器（Pending 合并投递 → Coverage 覆盖判定 → Self-heal 确定性自愈），`lib/gate.js` 与 `lib/sections.js` 退化为薄装配层。
+
+### 三、`emitted` 投递记账与 D20 对称清扫
+
+- **投递确认记账**：仅在 `<gate-loaded>` 消息确认追加到 `decision.messages` 之后调用 `markEmitted`，避免追加前抛错导致已加载能力静默丢失。
+- **D20 对称清扫**：`unload` / 会话清理 / 状态重置路径对称清理 `emitted` 记账与缓存，保证重复加载与恢复场景行为一致。
+
+### 四、护栏、压缩保护与 WSL 实机验收
+
+- **护栏 `GATE_AUTHORED_KINDS` 补齐**：在 `lib/guardrail.js` 将 `"gate-loaded"` 纳入 `GATE_AUTHORED_KINDS`（同步在 `lib/prestep.js` 的 `collectSlashInvocations` 跳过 `isLoadedMessage`），确保 `<gate-loaded>` 不会被误判为用户插话而触发 `resetRepeatGuard`。
+- **`billion-context` 纯配置保护**：通过 `protectedUserPatterns` 配置规则保护 `<gate-loaded>` / `<gate-tail>` 消息不被上下文压缩误折叠，无需修改 `billion-context` 源码。
+- **WSL 实机验收脚本**：新增 `scripts/wsl-accept-gate-loaded.mjs` 可复现验收脚本，验证真实宿主环境下的 `<gate-loaded>` 投递、覆盖抑制与自愈行为。
+
+### 五、测试覆盖、文档与发版元信息
+
+- **单元测试与契约测试**：新增 `test/loaded-state.test.mjs`（状态机与 `emitted` 记账）、`test/declaration.test.mjs`（声明渲染与覆盖解析）、`test/tail-coordinator.test.mjs`（协调器三阶段行为）、`test/billion-context-protection.test.mjs`（纯配置保护规则验证），并在 `test/guardrail.test.mjs` 补齐 `source.kind === "gate-loaded"` 不触发重置的回归断言。
+- **兼容性**：策略文件 `gate.json`（v3）、控制面 HTTP 路由与四件套闸门工具（`gate_status` / `gate_search` / `gate_load` / `gate_invoke`）均保持向后兼容，升级无需数据迁移。
+- **发版版本同步**：`package.json`、`scripts/test-suites.mjs`（`BASELINE_VERSION`）、`client/index.js`（`PANEL_VERSION`）、`test/seams/s4-frontend-v2.test.mjs`、`docs/ARCHITECTURE.md` 与本段统一升级为 `0.9.0`。
+
 ## [0.8.0] — 2026-11-28
 
 0.8.0 是**破坏性变更（Breaking Change）**版本：移除与 `gate_invoke` 重复的常驻转发工具 `gate_call`，闸门工具面由 5 个收敛为 4 个（`gate_status` / `gate_search` / `gate_load` / `gate_invoke`），转发执行口唯一化为 `gate_invoke`。除工具名消失外，策略文件形状、控制面路由与目录字节均不变；旧 `gate.json` 不需要迁移，回退到 `v0.7.2` 也无需数据迁移。

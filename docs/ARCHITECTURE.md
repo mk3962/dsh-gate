@@ -1,6 +1,6 @@
-# dsh-gate 架构（0.6.0）
+# dsh-gate 架构（0.9.0）
 
-> 本文描述 0.6.0 的模块边界、数据流与接缝不变量。旧版本术语已废止，统一称 **层 0 / 层 1 / 层 2**（关闭零、常驻一、按需二）。
+> 本文描述 0.9.0 的模块边界、数据流与接缝不变量。旧版本术语已废止，统一称 **层 0 / 层 1 / 层 2**（关闭零、常驻一、按需二）。
 
 ## 1. 一句话
 
@@ -17,7 +17,10 @@ dsh-gate 把「模型能看见多少提示面」收成一份策略文件：**层
     │ 运行时层                    │   │ 控制面层                  │
     │ gate / sections / prestep   │   │ server + lib/control/*    │
     │ proxy / guardrail / server  │   │ 路由表 / 错误信封 / 指标  │
-    └───────────────▲────────────┘   └───────────▲───────────────┘
+    │ ── 已加载态三件套 ──        │   └───────────▲───────────────┘
+    │ loaded-state / declaration  │               │
+    │ tail（唯一投递与记账点）    │               │
+    └───────────────▲────────────┘               │
                     │ 只读计划                    │ 只读写策略
     ┌───────────────┴────────────────────────────┴───────────────┐
     │ 领域层（纯函数，零宿主依赖）                                │
@@ -32,12 +35,15 @@ dsh-gate 把「模型能看见多少提示面」收成一份策略文件：**层
 
 依赖方向只有自上而下：领域层不认识宿主，运行时层不直接读写文件，控制面不自己拼归层判断。
 
-## 3. 模块清单（0.6.0）
+## 3. 模块清单（0.9.0）
 
 | 模块 | 角色 | 关键导出 |
 |---|---|---|
 | lib/index.js | 插件入口：挂载限制、段落、pre-step、护栏、工具与控制面，返回卸载函数 | apply |
-| lib/gate.js | agent 级状态机：attach / release / 计划刷新 / 诊断快照 | createGate, pickStatus |
+| lib/gate.js | agent 级状态机：attach / release / 计划刷新 / 诊断快照。已加载态委托 loaded-state，声明与索引渲染委托 declaration，投递委托 tail —— 薄装配层，不再自己拼文本 | createGate, pickStatus |
+| lib/loaded-state.js | **已加载态唯一真源**：loaded / emitted 两本账、可声明判定、待声明差集、D20 对称清扫 | LoadedState, createLoadedState, isDeclarable, declarableNames |
+| lib/declaration.js | **声明渲染唯一实现**：`<gate-loaded>` 签名块、`<gate-section>` 段落实体、`<gate-tail>` 索引行；纯渲染，绝不写记账 | DeclarationRenderer, createDeclarationRenderer, extractDeclaredNamesFromLoadedBlock |
+| lib/tail.js | **投递与记账唯一入口**：把待声明项合并成一条受保护 user 消息、核对活跃上下文覆盖、只在缺失或折叠后补索引 | TailCoordinator, createTailCoordinator, activeSurfaceMessages |
 | lib/policy.js | 策略解析入口：把 config 与 gate.json 合成有效策略 | resolvePolicy, defaultDshHome |
 | lib/policy-schema.js | **策略字段唯一真源**：模板、归一、逐键合并、严格校验、内省、v2 迁移键集 | POLICY_FIELDS, emptyPolicyTemplate, mergePolicyLayer, validatePolicyInput, normalizePolicyDocument, describePolicySchema |
 | lib/storage-seam.js | **唯一落盘边界**：BOM、原子 rename、备份、revision、写串行、五级读取诊断 | createPolicyStore, createFilePolicyStore, createMemoryStorageAdapter, createDiskStorageAdapter, stripBom, STORAGE_CODES |
@@ -49,8 +55,8 @@ dsh-gate 把「模型能看见多少提示面」收成一份策略文件：**层
 | lib/capabilities.js | 能力视图：把工具/段落/技能投影成带来源与置信度的能力行 | capabilityState, capabilityOfTool, resolveToolDecision |
 | lib/skills.js | 技能扫描、导入与来源标注 | scanSkills, skillSourceLabel |
 | lib/sections.js | 段落装配与摘除（只读 plan.sections） | mountSectionGate |
-| lib/prestep.js | pre-step 有序管线（尾块自愈与去重） | mountPreStepPipeline |
-| lib/proxy.js | 闸门四工具族（`gate_status` / `gate_search` / `gate_load` / `gate_invoke`）：状态、搜索、加载、统一转发 | registerGateTools |
+| lib/prestep.js | pre-step 有序管线（技能注入 → 已加载态投递 → 护栏复位）；尾块逻辑只剩一层委托，实现在 tail.js | mountPreStepPipeline, mountTailGate, applyTailStep |
+| lib/proxy.js | 闸门四工具族（`gate_status` / `gate_search` / `gate_load` / `gate_invoke`）：状态、搜索、加载、统一转发。`gate_load` 只回结构化结果与一句确认，声明字节一律由 pre-step 投递 | registerGateTools |
 | lib/guardrail.js | 重复调用护栏（只读文本视图，不解析结构化块） | mountRepeatGuard |
 | lib/mcp.js / lib/upstream.js | MCP 自挂与上游工具面 | — |
 | lib/server.js | 控制面 HTTP 页与 JSON 端点 | mountServer |
