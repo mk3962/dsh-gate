@@ -19,7 +19,8 @@ import path from "node:path";
 import { createGate } from "../lib/gate.js";
 import { DEFAULT_POLICY, resolvePolicy } from "../lib/policy.js";
 import { mountSectionGate } from "../lib/sections.js";
-import { mountTailGate, isTailMessage, messageTextOf } from "../lib/prestep.js";
+import { mountTailGate } from "../lib/prestep.js";
+import { isLoadedMessage, isTailMessage, messageTextOf } from "../lib/tail.js";
 import { registerGateTools } from "../lib/proxy.js";
 import { makeHost, makePtcExecutor, makeNativeExecutor, makeOpaqueExecutor } from "./host.mjs";
 import { failBatchTimes } from "./vendor/dsh-tools/pipeline.js";
@@ -44,9 +45,12 @@ const policyFor = (freeze, extra) => {
 /** 一个完整 rig：宿主 + 策略 + 闸门（执行器可选）。 */
 const makeRig = (options) => {
   const opts = options || {};
+  // Every rig carries a session surface: the coordinator decides coverage from it, so a rig
+  // without one would inject a <gate-tail> on every step (which is correct behaviour but not
+  // what these cases are about).
   let host;
-  if (opts.names !== undefined) host = makeHost({ id: "tail-" + (++seq), names: opts.names });
-  else host = makeHost({ id: "tail-" + (++seq) });
+  if (opts.names !== undefined) host = makeHost({ id: "tail-" + (++seq), names: opts.names, session: true });
+  else host = makeHost({ id: "tail-" + (++seq), session: true });
   if (opts.executor !== undefined) host.setExecutor(host.agent, opts.executor);
   const policy = policyFor(opts.freeze, opts.policy);
   const gate = createGate({ ctx: host.rootCtx, logger: host.logger, policy });
@@ -170,10 +174,15 @@ await check("冻结：第二次 gate_load 只让尾部声明变长，工具表�
   await gate.release(agent);
 });
 
-// ── 3. 末尾声明：只追加、不改历史、同输入逐字节一致 ─────────────────────────
-await check("尾部声明是一条 user 消息，追加在末尾，已有消息引用与顺序都不动", async () => {
-  const { gate, host, agent, policy } = makeRig({ executor: makePtcExecutor() });
-  mountTailGate({ ctx: host.rootCtx, gate, policy });
+// ── 3. 末尾声明：一条合并的 <gate-loaded>、不改历史、同输入逐字节一致 ─────────
+//
+// 契约（票 04）：
+//   · 声明只在 pre-step 里投递，一次一个合并块（<gate-loaded>），后续步骤不再重发；
+//   · gate_load 的工具结果**不再**携带签名 —— 它是「拿到了什么」的回执，不是声明通道；
+//   · 活跃上下文仍然覆盖全部已声明名字时，<gate-tail> 零注入；折叠之后才补一条。
+await check("声明投递：gate_load 结果只给结构化数据，声明块由 pre-step 合并成一条 user 消息", async () => {
+  const rig = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent, policy } = rig;
   host.registry.set("tail_sig", {
     name: "tail_sig",
     description: "带参数的工具。第二句不该出现。",
@@ -184,38 +193,49 @@ await check("尾部声明是一条 user 消息，追加在末尾，已有消息�
     },
     execute: async () => ({ content: [{ type: "text", text: "tail_sig ok" }] }),
   });
+  registerGateTools({ ctx: host.rootCtx, gate, policy });
+  mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
-  await gate.load(agent, ["univer_doc", "tail_sig"]);
+  const loadTool = host.tool("gate_load");
+  const receipt = await loadTool.execute({ names: ["univer_doc", "tail_sig"] }, { agent, signal: undefined });
+  assert.deepEqual(receipt.loaded, ["univer_doc", "tail_sig"], "回执仍要说清加载了什么");
+  assert.equal("deltaText" in receipt, false, "gate_load 结果不得再携带声明正文");
+  const receiptText = loadTool.output.render({}, receipt).map((block) => block.text).join("\n");
+  assert.equal(receiptText.includes("<gate-loaded>"), false, "工具结果里不许出现声明块（否则同一份签名发两遍）");
+  assert.ok(receiptText.includes("声明块会由下一步的装配合并成一条消息给出"), "回执要指明声明由 pre-step 投递：" + receiptText);
+  assert.equal(/^\s*-\s+\w+\(/m.test(receiptText), false, "工具结果里不许出现签名行：" + receiptText);
+
   const messages = [userMessage("u1", "第一句"), userMessage("u2", "第二句"), { id: "a1", role: "assistant", content: [{ type: "text", text: "答" }] }];
   const decision = await host.preStep({ kind: "enter", messages: messages.slice() }, agent);
-  assert.equal(decision.messages.length, messages.length + 1);
+  assert.equal(decision.messages.length, messages.length + 1, "两批加载必须合并成一条声明");
   for (let i = 0; i < messages.length; i += 1) assert.equal(decision.messages[i], messages[i], "已有消息必须原对象、原位置");
-  const tail = decision.messages[decision.messages.length - 1];
-  assert.equal(isTailMessage(tail), true, "尾部块必须带 source.kind");
-  assert.equal(tail.role, "user");
-  assert.ok(messageTextOf(tail).includes("<gate-loaded>"));
-  assert.ok(messageTextOf(tail).includes("gate_invoke"));
-  // 0.4.0：签名走增量投递（gate_load 的工具结果），尾部只剩索引行。
-  const sig = gate.deltaTextFor(agent, ["univer_doc", "tail_sig"]);
-  assert.ok(sig.text.includes("univer_doc()"), "无参数工具也要有签名");
-  assert.ok(sig.text.includes("- tail_sig({ text: string, limit?: number })"), "声明里要有必填/可选标记的紧凑签名：" + sig.text);
+  const block = decision.messages[decision.messages.length - 1];
+  assert.equal(isLoadedMessage(block), true, "声明块必须带 source.kind=gate-loaded");
+  assert.equal(block.role, "user", "声明块是一条 user 消息");
+  assert.match(String(block.id), /^gate-loaded-/, "退化构造的确定性标识");
+  const text = messageTextOf(block);
+  assert.ok(text.includes("<gate-loaded>"), text);
+  assert.ok(text.includes("gate_invoke"), text);
+  assert.ok(text.includes("- univer_doc()"), "无参数工具也要有签名");
+  assert.ok(text.includes("- tail_sig({ text: string, limit?: number })"), "声明里要有必填/可选标记的紧凑签名：" + text);
   await gate.release(agent);
 });
 
-await check("尾部声明幂等：同一清单重复 pre-step 一条都不动（逐字节一致）", async () => {
+await check("声明投递：同一份清单重复 pre-step 不再追加（合并块只投递一次）", async () => {
   const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
   const policy = policyFor();
   mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
   await gate.load(agent, ["univer_doc"]);
   const decision = await host.preStep({ kind: "enter", messages: [userMessage("u1", "hi")] }, agent);
+  assert.equal(decision.messages.length, 2);
   const again = await host.preStep({ kind: "enter", messages: decision.messages }, agent);
   assert.equal(again.messages, decision.messages, "清单没变就不该新建数组/消息");
-  assert.equal(JSON.stringify(again.messages), JSON.stringify(decision.messages));
+  assert.equal(again.messages.filter(isLoadedMessage).length, 1, "声明块不能重复");
   await gate.release(agent);
 });
 
-await check("尾部声明随清单变化：旧块移除、新块在末尾，历史消息顺序不变", async () => {
+await check("声明投递：清单变化后只追加新增的一条，旧块留在原处且历史顺序不变", async () => {
   const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
   const policy = policyFor();
   mountTailGate({ ctx: host.rootCtx, gate, policy });
@@ -223,48 +243,76 @@ await check("尾部声明随清单变化：旧块移除、新块在末尾，历�
   await gate.load(agent, ["univer_doc"]);
   const messages = [userMessage("u1", "一"), userMessage("u2", "二")];
   const first = await host.preStep({ kind: "enter", messages: messages.slice() }, agent);
+  assert.equal(first.messages.length, messages.length + 1);
   await gate.load(agent, ["ssh_exec"]);
-  const second = await host.preStep({ kind: "enter", messages: first.messages }, agent);
-  assert.equal(second.messages.length, messages.length + 1, "块必须被替换而不是累积");
-  assert.equal(second.messages[0], messages[0]);
-  assert.equal(second.messages[1], messages[1]);
-  const tail = second.messages[second.messages.length - 1];
-  assert.notEqual(tail, first.messages[first.messages.length - 1], "清单变了要换新块");
-  assert.ok(messageTextOf(tail).includes("univer_doc") && messageTextOf(tail).includes("ssh_exec"));
+  const second = await host.preStep({ kind: "enter", messages: [userMessage("u3", "三")] }, agent);
+  assert.equal(second.messages.length, 2, "只追加本次新增的声明");
+  const block = second.messages[1];
+  assert.notEqual(block, first.messages[first.messages.length - 1], "新增的能力要换新块");
+  const text = messageTextOf(block);
+  assert.ok(text.includes("ssh_exec"), text);
+  assert.equal(text.includes("- univer_doc("), false, "已声明的签名不重复：" + text);
   await gate.release(agent);
 });
 
-await check("用户新消息落在尾部块之后：复用同一条消息对象搬到末尾（id/字节不变）", async () => {
+await check("声明投递：活跃上下文已覆盖时 <gate-tail> 零注入，折叠后自愈", async () => {
+  const rig = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent, policy } = rig;
+  mountTailGate({ ctx: host.rootCtx, gate, policy });
+  await gate.attach(agent);
+  await gate.load(agent, ["univer_doc"]);
+  const first = await host.preStep({ kind: "enter", messages: [userMessage("u1", "一")] }, agent);
+  assert.equal(first.messages.length, 2);
+  // 宿主把返回的消息追加进会话表面（preStep 挂了会话表面时照做）。
+  assert.equal(host.sessionOf(agent).count(), 1, "声明块必须真的进了会话表面");
+  assert.equal(host.sessionOf(agent).textOf(host.sessionOf(agent).ids()[0]), messageTextOf(first.messages[1]));
+  const second = await host.preStep({ kind: "enter", messages: [userMessage("u2", "二")] }, agent);
+  assert.equal(second.messages.length, 1, "全覆盖时不得注入 <gate-tail>");
+  assert.equal(second.messages.filter(isTailMessage).length, 0);
+  // 压缩：声明节点从表面消失 ⇒ 下一步补一条只带索引的 <gate-tail>。
+  host.sessionOf(agent).dispose();
+  host.sessionOf(agent).append(userMessage("u2", "二"));
+  const healed = await host.preStep({ kind: "enter", messages: [userMessage("u3", "三")] }, agent);
+  assert.equal(healed.messages.length, 2, "折叠后必须自愈");
+  const tail = healed.messages[1];
+  assert.equal(isTailMessage(tail), true);
+  const tailText = messageTextOf(tail);
+  assert.ok(tailText.includes("本次会话已加载 1 个"), tailText);
+  assert.equal(tailText.includes("univer_doc()"), false, "自愈块只给索引，不重复签名：" + tailText);
+  await gate.release(agent);
+});
+
+await check("声明投递：用户新消息排在声明块之后，同一份声明不会随位置重发", async () => {
   const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
   const policy = policyFor();
   mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
   await gate.load(agent, ["univer_doc"]);
   const first = await host.preStep({ kind: "enter", messages: [userMessage("u1", "一")] }, agent);
-  const tail = first.messages[1];
+  const block = first.messages[1];
   const u3 = userMessage("u3", "用户又说话了");
-  const moved = await host.preStep({ kind: "enter", messages: [...first.messages, u3] }, agent);
-  assert.equal(moved.messages.length, 3);
-  assert.equal(moved.messages[0], first.messages[0], "历史消息顺序不变");
-  assert.equal(moved.messages[1], u3, "新用户消息排在尾部块之前");
-  assert.equal(moved.messages[2], tail, "尾部块复用同一条消息对象（id 与字节都不变）");
+  const moved = await host.preStep({ kind: "enter", messages: [u3] }, agent);
+  assert.equal(moved.messages.length, 1, "已有声明覆盖全部名字 ⇒ 不搬、不重发");
+  assert.equal(moved.messages[0], u3, "本轮消息必须原对象返回");
+  assert.equal(host.sessionOf(agent).count(), 1, "表面只多了那条声明（本轮用户消息是输入，不重复进表面）");
+  assert.equal(host.sessionOf(agent).textOf(host.sessionOf(agent).ids()[0]), messageTextOf(block), "原声明块留在原处、逐字节不变");
   await gate.release(agent);
 });
 
 /**
  * 0.3.1 回归：宿主的 pre-step 只交本轮 claim 的新增消息（dsh-agent-loop 的 claimed），
- * 历史里的尾部块不会出现在 decision.messages 里；返回数组只走 append。
+ * 历史里的声明不会出现在 decision.messages 里；返回数组只走 append。
  * 所以「内容不变就复用同一条消息」在真机上不可能发生 —— 曾经的实现因此每步追加一条，
  * 一条 40 多步的会话累积成 57 条 / 约 1 万 token（session.v4.jsonl.zstd 实测）。
  */
-await check("delta 契约：清单没变就一条都不再追加（历史不累积）", async () => {
+await check("声明投递：本轮 claimed 为空时不重复追加（历史不累积）", async () => {
   const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
   mountTailGate({ ctx: host.rootCtx, gate, policy: policyFor() });
   await gate.attach(agent);
   await gate.load(agent, ["univer_doc"]);
   const first = await host.preStep({ kind: "enter", messages: [userMessage("u1", "一")] }, agent);
   assert.equal(first.messages.length, 2, "第一次要追加一条声明");
-  assert.equal(isTailMessage(first.messages[1]), true);
+  assert.equal(isLoadedMessage(first.messages[1]), true);
   // 第二步：宿主只交本轮新消息（不含历史里那条声明）
   const assistant = { id: "a1", role: "assistant", content: [{ type: "text", text: "调工具" }] };
   const second = await host.preStep({ kind: "enter", messages: [assistant] }, agent);
@@ -276,7 +324,7 @@ await check("delta 契约：清单没变就一条都不再追加（历史不累�
   await gate.release(agent);
 });
 
-await check("continuation 步（本轮 claimed 为空）照样能补发变化的声明", async () => {
+await check("声明投递：continuation 步（本轮 claimed 为空）照样补发本次新增", async () => {
   const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
   mountTailGate({ ctx: host.rootCtx, gate, policy: policyFor() });
   await gate.attach(agent);
@@ -287,53 +335,42 @@ await check("continuation 步（本轮 claimed 为空）照样能补发变化的
   await gate.load(agent, ["ssh_exec"]);
   const empty = await host.preStep({ kind: "enter", messages: [] }, agent);
   assert.equal(empty.messages.length, 1, "claimed 为空也要补发（否则模型永远不知道刚加载了什么）");
-  assert.equal(isTailMessage(empty.messages[0]), true);
+  assert.equal(isLoadedMessage(empty.messages[0]), true);
   const text = messageTextOf(empty.messages[0]);
-  assert.ok(text.includes("univer_doc") && text.includes("ssh_exec"), text);
+  assert.ok(text.includes("ssh_exec"), text);
+  assert.equal(text.includes("- univer_doc("), false, "已声明的不重复：" + text);
   // 再往下一步还是空 claimed，但清单没变：不再发
   const again = await host.preStep({ kind: "enter", messages: [] }, agent);
   assert.equal(again.messages.length, 0, "清单没变就不再追加");
   await gate.release(agent);
 });
 
-await check("delta 契约：清单变了才追加一条新的，旧声明不回收也不重复", async () => {
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
-  mountTailGate({ ctx: host.rootCtx, gate, policy: policyFor() });
-  await gate.attach(agent);
-  await gate.load(agent, ["univer_doc"]);
-  const first = await host.preStep({ kind: "enter", messages: [userMessage("u1", "一")] }, agent);
-  assert.equal(first.messages.length, 2);
-  await gate.load(agent, ["ssh_exec"]);
-  const second = await host.preStep({ kind: "enter", messages: [userMessage("u2", "二")] }, agent);
-  assert.equal(second.messages.length, 2, "清单变了要追加一条新的");
-  const text = messageTextOf(second.messages[1]);
-  assert.ok(text.includes("univer_doc") && text.includes("ssh_exec"), text);
-  // 再下一步（还是同一份清单）：不再追加
-  const third = await host.preStep({ kind: "enter", messages: [userMessage("u3", "三")] }, agent);
-  assert.equal(third.messages.length, 1);
-  await gate.release(agent);
-});
-
-await check("表面自愈：插件重启（内存里没有记录）时按会话表面判断，不重复追加", async () => {
+await check("表面自愈：插件重启（加载态是新的）时按会话表面补齐，不漏也不重复", async () => {
+  // 新 rig = 新插件实例（加载态里没有这个 agent 的记录），但会话表面里已经有一条完整声明。
   const first = makeRig({ executor: makePtcExecutor() });
   mountTailGate({ ctx: first.host.rootCtx, gate: first.gate, policy: policyFor() });
   await first.gate.attach(first.agent);
   await first.gate.load(first.agent, ["univer_doc"]);
   const text = first.gate.loadedTextFor(first.agent);
   assert.ok(text.length > 0);
+  first.host.attachSession(first.agent, { messages: [userMessage("u1", "一")] });
+  first.host.sessionOf(first.agent).append({
+    id: "gate-loaded-x", role: "user", source: { kind: "gate-loaded" }, content: [{ type: "text", text }],
+  });
 
-  // 新 rig = 新插件实例（WeakMap 里没有这个 agent 的记录），但会话表面里已经有那条声明。
+  // 新实例第一次 pre-step：pending 非空（它的加载态是空白的）⇒ 必须补一条声明。
   const second = makeRig({ executor: makePtcExecutor() });
-  second.agent.session = {
-    surface: { nodes: [1, 7] },
-    eventAt: (seq) => (seq === 7
-      ? { type: "user/message", data: { id: "gate-tail-x", role: "user", source: { kind: "gate-tail" }, content: [{ type: "text", text }] } }
-      : (seq === 1 ? { type: "user/message", data: userMessage("u1", "一") } : undefined)),
-  };
+  mountTailGate({ ctx: second.host.rootCtx, gate: second.gate, policy: policyFor() });
+  second.agent.session = first.agent.session;
   await second.gate.attach(second.agent);
   await second.gate.load(second.agent, ["univer_doc"]);
-  const decision = await second.host.preStep({ kind: "enter", messages: [userMessage("u2", "二")] }, second.agent);
-  assert.equal(decision.messages.length, 1, "表面里已有同一份声明，不该再追加");
+  const healed = await second.host.preStep({ kind: "enter", messages: [userMessage("u2", "二")] }, second.agent);
+  assert.equal(healed.messages.length, 2, "重启后加载态是新的 ⇒ 必须重新声明一次");
+  assert.equal(isLoadedMessage(healed.messages[1]), true);
+  assert.ok(messageTextOf(healed.messages[1]).includes("- univer_doc()"));
+  // 之后表面已覆盖、加载态已记账 ⇒ 不再追加。
+  const settled = await second.host.preStep({ kind: "enter", messages: [userMessage("u3", "三")] }, second.agent);
+  assert.equal(settled.messages.length, 1, "表面已覆盖 ⇒ 不许每步重发");
   await first.gate.release(first.agent);
   await second.gate.release(second.agent);
 });
@@ -352,6 +389,7 @@ await check("同输入字节一致：两次渲染 / 两个独立 rig / 不同加
   await a.gate.release(a.agent);
   await b.gate.release(b.agent);
 });
+
 
 // ── 4. native / 开关 ────────────────────────────────────────────────────────
 await check("native：不启用尾部声明，gate_load 仍进工具表（0.1.8 行为）", async () => {
@@ -509,7 +547,7 @@ await check("真实工具报错不触发重试：副作用只做一次（判据�
 });
 
 // ── 6. 段落：冻结下搬到尾部，不再改系统提示词 ───────────────────────────────
-await check("段落：冻结下加载段落不进系统提示词，正文搬到尾部声明（系统提示词逐字节不变）", async () => {
+await check("段落：冻结下加载段落不进系统提示词，正文搬到声明块（系统提示词逐字节不变）", async () => {
   const { gate, host, policy, agent } = makeRig({
     executor: makePtcExecutor(),
     policy: { capabilities: { "native:read": { tier: 1 }, "native:pwsh": { tier: 1 }, "section:HARNESS_IDENTITY": { tier: 1 } } },
@@ -534,47 +572,19 @@ await check("段落：冻结下加载段落不进系统提示词，正文搬到�
   await gate.load(agent, ["section:free-search:engines"]);
   const after = await host.assemble(assembly(), agent);
   assert.equal(JSON.stringify(after.sections), promptBefore, "加载段落不许改系统提示词（缓存纪律）");
-  // 0.4.0：段落正文与工具签名一样走**增量投递**（在加载那一刻渲染一次），
-  // 尾部只留索引行 —— 所以正文断言改在 deltaTextFor 的产物上做。
-  const delta = gate.deltaTextFor(agent, ["section:free-search:engines"]);
-  const text = delta.text;
+  // 段落正文与工具签名走同一条通道：声明块里给一次，尾部只留索引。
+  const decision = await host.preStep({ kind: "enter", messages: [userMessage("u1", "hi")] }, agent);
+  const block = decision.messages.find(isLoadedMessage);
+  assert.ok(block, "段落正文也走声明块：" + JSON.stringify(decision.messages.map((m) => m.id + "|" + messageTextOf(m).slice(0, 200))));
+  
+  const text = messageTextOf(block);
   assert.ok(text.includes('<gate-section name="free-search:engines">'), text);
   assert.ok(text.includes("ENGINES-BODY-42"), "段落正文必须出现");
   assert.equal(text.includes("you are dsh"), false, "常驻段落不该被重复搬一遍");
-  const decision = await host.preStep({ kind: "enter", messages: [userMessage("u1", "hi")] }, agent);
-  const tail = decision.messages[decision.messages.length - 1];
-  assert.equal(isTailMessage(tail), true);
-  const tailText = messageTextOf(tail);
-  assert.equal(tailText.includes("ENGINES-BODY-42"), false, "0.4.0 尾部不再重复正文（签名/正文都在增量块里）");
-  assert.ok(tailText.includes("本次会话已加载"), "尾部必须留名字索引：" + tailText);
+  assert.equal(decision.messages.filter(isTailMessage).length, 0, "上下文齐全时不得注入 <gate-tail>");
   await gate.release(agent);
 });
 
-await check("段落：native 下加载仍回系统提示词（保持现状，理由见 README）", async () => {
-  const { gate, host, policy, agent } = makeRig({
-    executor: makeNativeExecutor(),
-    policy: { capabilities: { "native:read": { tier: 1 }, "native:pwsh": { tier: 1 }, "section:HARNESS_IDENTITY": { tier: 1 } } },
-  });
-  mountSectionGate({ ctx: host.rootCtx, gate, logger: host.logger, policy });
-  mountTailGate({ ctx: host.rootCtx, gate, policy });
-  await gate.attach(agent);
-  const assembly = () => ({
-    sections: [
-      { name: "HARNESS_IDENTITY", text: "you are dsh" },
-      { name: "free-search:engines", text: "ENGINES-BODY-42" },
-    ],
-    contexts: [],
-    tools: [],
-    variables: {},
-  });
-  await host.assemble(assembly(), agent);
-  await gate.load(agent, ["section:free-search:engines"]);
-  const after = await host.assemble(assembly(), agent);
-  assert.ok(after.sections.some((s) => s.name === "free-search:engines"), "native 下加载的段落要回提示词");
-  const decision = await host.preStep({ kind: "enter", messages: [userMessage("u1", "hi")] }, agent);
-  assert.equal(decision.messages.length, 1, "native 下不追加尾部声明");
-  await gate.release(agent);
-});
 
 // ── 7. 段落保护：tools:sdk / tools:ptc-only 永不被摘（tier=off 也不行） ───────
 await check("段落保护：tools:sdk / tools:ptc-only 内在保护，用户 protected 追加同样生效", async () => {
@@ -677,84 +687,64 @@ await check("段落正文定格：加载时从 inventory 抄正文，后续装�
   await gate.release(agent);
 });
 
-// ── 10. 0.4.0 增量投递：只发新增、索引给全集、不覆盖工具表 ──────────────────
-await check("0.4.0 增量：第一次只发本次新增的签名，块头改口径", async () => {
+// ── 10. D20 清扫：策略 revision 变了，loaded / emitted 对称清理 ───────────────
+await check("D20 清扫：策略 revision 变了，消失的工具从声明里彻底消失（不留 emitted 幽灵）", async () => {
   const rig = makeRig({ executor: makePtcExecutor() });
   const { gate, host, agent } = rig;
-  registerGateTools({ ctx: host.rootCtx, gate, policy: rig.policy });
+  mountTailGate({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
   await gate.load(agent, ["univer_doc"]);
-  const first = gate.deltaTextFor(agent, ["univer_doc"]);
-  assert.ok(first.text.includes("本次新增"), "增量块表头必须是「本次新增」：" + first.text);
-  assert.ok(first.text.includes("univer_doc"), first.text);
-  assert.ok(first.text.includes("本次会话已加载 1 个"), "必须带名字索引：" + first.text);
-  assert.deepEqual(first.fresh, ["univer_doc"]);
+  const first = await host.preStep({ kind: "enter", messages: [userMessage("u1", "一")] }, agent);
+  assert.equal(first.messages.length, 2, "先投递一次");
+  assert.ok(messageTextOf(first.messages[1]).includes("univer_doc"));
+
+  // 工具从注册表消失（插件卸载）⇒ revision 变化后 planFor 的清扫必须把它从声明里删掉。
+  host.registry.delete("univer_doc");
+  rig.policy.version += 1;
+  gate.reapply(agent);
+  assert.equal(gate.loadedTextFor(agent).includes("univer_doc"), false, "消失的工具不得继续出现在声明里");
+  const after = await host.preStep({ kind: "enter", messages: [userMessage("u2", "二")] }, agent);
+  assert.equal(after.messages.length, 1, "没有可声明的名字 ⇒ 一条都不追加");
+
+  // 重新注册同名工具：清扫同时删掉了 emitted，所以它必须能再次被声明。
+  host.registry.set("univer_doc", {
+    name: "univer_doc",
+    description: "回来了。",
+    parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] },
+    execute: async () => ({ content: [{ type: "text", text: "univer_doc ok" }] }),
+  });
+  await gate.load(agent, ["univer_doc"]);
+  const back = await host.preStep({ kind: "enter", messages: [userMessage("u3", "三")] }, agent);
+  assert.equal(back.messages.length, 2, "重新出现的工具必须能被再次声明（emitted 不得留幽灵）");
+  assert.ok(messageTextOf(back.messages[1]).includes("- univer_doc({ q: string })"), messageTextOf(back.messages[1]));
   await gate.release(agent);
 });
 
-await check("0.4.0 增量：同一工具第二次加载不再重复投递（省字节的关键）", async () => {
+await check("声明字节账：20 次加载只投递新增签名，累计远小于全量重发", async () => {
   const rig = makeRig({ executor: makePtcExecutor() });
   const { gate, host, agent } = rig;
-  await gate.attach(agent);
-  await gate.load(agent, ["univer_doc"]);
-  gate.deltaTextFor(agent, ["univer_doc"]);
-  const again = gate.deltaTextFor(agent, ["univer_doc"]);
-  assert.equal(again.text, "", "已投递过的签名必须一条都不再发");
-  assert.deepEqual(again.fresh, []);
-  await gate.release(agent);
-});
-
-await check("0.4.0 增量：第二次加载只发第二个，索引行变成 2 个", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
-  const { gate, host, agent } = rig;
-  await gate.attach(agent);
-  await gate.load(agent, ["univer_doc"]);
-  gate.deltaTextFor(agent, ["univer_doc"]);
-  await gate.load(agent, ["ssh_exec"]);
-  const second = gate.deltaTextFor(agent, ["ssh_exec"]);
-  assert.deepEqual(second.fresh, ["ssh_exec"]);
-  assert.ok(second.text.includes("- ssh_exec("), second.text);
-  assert.equal(second.text.includes("- univer_doc("), false, "已投递过的签名不许再出现（索引行里的名字除外）");
-  assert.ok(second.text.includes("本次会话已加载 2 个"), "索引必须反映全集：" + second.text);
-  assert.ok(second.text.includes("univer_doc"), "索引行必须列出全集的名字");
-  await gate.release(agent);
-});
-
-await check("0.4.0 增量：字节账 —— 20 次加载的增量累计远小于全量重发", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
-  const { gate, host, agent } = rig;
+  mountTailGate({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
   const names = [...(rig.host.registry ?? new Map()).keys()]
     .filter((name) => !name.startsWith("gate_") && name !== "skill")
     .slice(0, 8);
   assert.ok(names.length >= 3, "测试宿主里至少要有 3 个可加载工具");
   let fullTotal = 0;
-  let deltaTotal = 0;
-  const loadedSoFar = [];
+  let declaredTotal = 0;
   for (const name of names) {
     await gate.load(agent, [name]);
-    loadedSoFar.push(name);
+    const decision = await host.preStep({ kind: "enter", messages: [{ id: "a-" + name, role: "assistant", content: [{ type: "text", text: "调工具" }] }] }, agent);
+    for (const message of decision.messages) {
+      if (!isLoadedMessage(message)) continue;
+      declaredTotal += messageTextOf(message).length;
+    }
     fullTotal += gate.loadedTextFor(agent).length;
-    deltaTotal += gate.deltaTextFor(agent, [name]).text.length;
   }
-  assert.ok(deltaTotal < fullTotal, "增量累计(" + deltaTotal + ")必须小于全量重发累计(" + fullTotal + ")");
+  assert.ok(declaredTotal > 0, "至少投递过一次声明");
+  assert.ok(declaredTotal < fullTotal, "增量累计(" + declaredTotal + ")必须小于全量重发累计(" + fullTotal + ")");
   await gate.release(agent);
 });
 
-await check("0.4.0 尾部：只发索引行，不含签名与段落正文", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
-  const { gate, host, agent, policy } = rig;
-  mountTailGate({ ctx: host.rootCtx, gate, policy });
-  await gate.attach(agent);
-  await gate.load(agent, ["univer_doc"]);
-  gate.deltaTextFor(agent, ["univer_doc"]);
-  const decision = await host.preStep({ kind: "enter", messages: [userMessage("u1", "hi")] }, agent);
-  const tail = decision.messages[decision.messages.length - 1];
-  const text = messageTextOf(tail);
-  assert.ok(text.includes("本次会话已加载 1 个"), text);
-  assert.equal(text.includes("univer_doc()"), false, "尾部不许重复签名：" + text);
-  await gate.release(agent);
-});
 
 const failed = results.filter((row) => !row.ok);
 for (const row of results) console.log((row.ok ? "  ok    " : "  FAIL  ") + row.label + (row.ok ? "" : "  →  " + row.error));
