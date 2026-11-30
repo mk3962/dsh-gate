@@ -25,6 +25,7 @@ import {
   fingerprintOf,
   mountRepeatGuard,
   normalizeRepeatGuardConfig,
+  isGateAuthoredMessage,
   repeatGuardDiagnostics,
   resetRepeatGuardDiagnostics,
   signatureOf,
@@ -261,6 +262,16 @@ const ENABLED = { enabled: true };
   await rig.host.preStep({ kind: "enter", messages: [] }, rig.host.agent);
   assert.equal(repeatGuardDiagnostics().emptyInput, emptyBefore + 1, "空入口消息必须记降级计数（C44）");
   assert.ok((await rig.run("pwsh", { command: "ps2" }, "SAME")).notice !== undefined, "空入口消息不得重置 episode");
+
+  // gate-loaded belongs to GATE_AUTHORED_KINDS: recognized as gate-authored and does not trigger resetRepeatGuard.
+  const loadedMsg = { role: "user", source: { kind: "gate-loaded" }, content: [{ type: "text", text: "<gate-loaded>...</gate-loaded>" }] };
+  assert.equal(isGateAuthoredMessage(loadedMsg), true, "source.kind === 'gate-loaded' 必须识别为 gate 自产消息");
+  await rig.run("pwsh", { command: "ps3" }, "SAME");
+  await rig.run("pwsh", { command: "ps3" }, "SAME");
+  const resetsBeforeLoaded = repeatGuardDiagnostics().resets;
+  await rig.host.preStep({ kind: "enter", messages: [loadedMsg] }, rig.host.agent);
+  assert.equal(repeatGuardDiagnostics().resets, resetsBeforeLoaded, "gate-loaded 消息不得触发 resetRepeatGuard");
+  assert.ok((await rig.run("pwsh", { command: "ps3" }, "SAME")).notice !== undefined, "gate-loaded 消息不得打断护栏计数");
 
   // 直接 ctx.tools.execute() 的调用者没有 agent：无从提醒，也不能抛。
   const noAgent = await rig.host.postExecute({ name: "pwsh", arguments: { command: "ps" } }, resultOf("SAME"));
