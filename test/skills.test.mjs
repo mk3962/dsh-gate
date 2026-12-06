@@ -181,6 +181,10 @@ await checkAsync("常驻技能正文进系统提示词独立段落，两次装�
   const section = first.sections.find((s) => s.name === "gate-skill:alpha");
   assert.ok(section, "常驻技能应有独立段落：" + JSON.stringify(first.sections.map((s) => s.name)));
   assert.equal(section.interpolate, false);
+  // 票 07：宿主把段落 order 原样投影进 system/message，undefined 会让整轮会话以
+  // non-JSON-serializable 失败。常驻技能段必须自带有限 number 的 order。
+  assert.equal(Number.isFinite(section.order), true, "常驻技能段必须带有限 number 的 order");
+  assert.ok(section.order > 2600, "常驻技能段要排在宿主段落（实测上界 2600）之后");
   assert.ok(section.text.startsWith('<skill_content name="alpha">'), "正文要带统一包装：" + section.text.slice(0, 60));
   assert.ok(section.text.includes("ALPHA BODY"));
   // 常驻技能不列进按需目录（正文已经在系统提示词里，再列一遍是重复入口）。

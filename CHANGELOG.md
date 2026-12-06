@@ -69,6 +69,29 @@ alpha.4 的 `ToolsService` 公开面只剩 `isEmpty / admits / candidates / cand
 - **未知工具提示改口径**：从「可能是 conditional 注册」改为「目标工具当前对该 agent 不可见/未注册：先 `gate_load` 或检查策略档位」。
 - **技能激活信号默认关闭**：alpha.4 删掉 `when` 门后，`relaySkillActivation` 补发的伪 `exec` 缺 `token` 等新形状字段，有写坏会话的风险。因此 `SKILLS_DEFAULTS.activationRelay` 从 `true` 改为 `false`，`normalizeSkillsConfig` / `lib/control/core.js` / `client/index.js` 三处口径统一为「**只有显式 `true` 才算开**」，`gate.js` 的判据同步为 `policy.skills.activationRelay !== true` 即返回 `mode: "off"` 空回执。`activationPromote` 仍默认开（放出即常驻，不再依赖宿主门）。
 
+### 九、注入段落补 `order` 契约（会话级崩溃修复）
+
+**症状**：装上 0.10.0 后，`gate-accept` / `gate-ptc` 两 profile 一跑模型就整轮失败：
+
+```
+dsh: UNKNOWN: session event "system/message" carries non-JSON-serializable data
+```
+
+模型一步都没跑（`toolCalls=0`、`programs=0`）。
+
+**根因**：宿主 `dsh-system-prompt` 把 assembly 的每个段落原样投影进 `system/message` 事件（`lib/index.js:27` `order: section.order`，**不兜底**），随后 `dsh-session-store` 用 `snapshotJsonValue` 做无损 JSON 快照，`undefined` 键被判为不可序列化并抛错。gate 注入的 `gate-catalog` 与 `gate-skill:<name>` 两类段落此前**没有 `order` 字段**。崩溃路径经插桩定位到 `$.message.source.sections[13].order`（段落名 `gate-catalog`）。
+
+**隔离矩阵**（副本 DSH_HOME，全变量唯一）：摘掉 dsh-gate → exit 0；`gate.json enabled=false` → exit 0；摘掉 assemble 钩子 → exit 0；钩子恢复 → exit 1。宿主侧无问题，与 univer / fixture-office 无关。0.9.0 同样复现 —— 这是旧有缺陷，alpha.4 只是把快照校验收紧到不再容忍。
+
+**修法**：新增 `lib/section-order.js` 作为注入段落 `order` 的单一真源：
+
+- 保留带常量 `GATE_SECTION_ORDER_BASE = 1_000_000`：宿主自有段落实测落在 `-1000`..`2600`，排序是 `a.order - b.order || compareNames`，gate 段落必须恒排最后；取 1e6 给宿主自身区间留四个数量级扩段余量。**取常量而非运行时探测宿主最大 order** —— order 会进系统提示词，随宿主段落集浮动会破坏 gate 一直依赖的逐字节稳定前缀缓存。
+- `CATALOG_SECTION_ORDER = BASE`、`RESIDENT_SKILL_SECTION_ORDER = BASE + 1`（先目录、后正文）。
+- `withGateSectionOrder(section, order)` 做入参硬校验，**不做兜底补值**：给缺 order 的段落悄悄补数，等于把「宿主会崩」换成「段落静默排错位置」，两者都比硬失败更难查。
+- `applyAssembly` 出口校验 gate 自造段落必须带有限 number 的 order，提前抛可读错误；只管 gate 自造的段落，宿主段落的 order 归宿主管（不误伤）。
+
+**测试**：新增 `test/section-order.test.mjs`（8 项，含「常驻段缺 order 必须在 gate 出口就抛」这一防复发闸门）；`test/skills.test.mjs` 补常驻段 order 断言；`scripts/effectiveness-cases.mjs` 新增 HF-7 定点破坏用例（去掉目录段 order → 探针必须发现）。
+
 ## [0.9.0] — 2026-11-30
 
 0.9.0 完成 **`<gate-loaded>` / `<gate-tail>` 双通道拆责与已加载态三模块重构**，修复 PTC 冻结模式下工具/技能声明与尾注自愈耦合导致的重复注入与上下文膨胀问题，并同步补齐护栏识别、上下文保护配置与 WSL 实机验收链路。

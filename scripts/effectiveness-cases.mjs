@@ -75,6 +75,16 @@ export const CASES = [
     "probe": "import assert from \"node:assert/strict\";\nimport { createHostAdapter } from \"./lib/host-adapter.js\";\nconst adapter = createHostAdapter({ get: () => undefined }, {});\nconst plain = adapter.userMessage(\"hi\");\nassert.equal(\"source\" in plain, false, \"无 source 时不得凭空写 source\");\nassert.deepEqual(plain, { role: \"user\", content: [{ type: \"text\", text: \"hi\" }] });\nconst relayed = adapter.userMessage(\"hi\", \"activation-relay\");\nassert.equal(relayed.source, \"activation-relay\");\nconst again = adapter.userMessage(\"hi\");\nassert.deepEqual(again, plain);\nassert.notEqual(again, plain, \"每次构造必须是新对象\");\nconsole.log(\"PROBE OK HF-6\");"
   },
   {
+    "id": "HF-7",
+    "kind": "host-fact",
+    "title": "注入段落必带有限 order（票 07）：宿主投影不兜底，undefined 会让整轮会话 non-JSON-serializable 失败",
+    "target": "lib/sections.js",
+    "requires": [],
+    "anchor": "    ? [...kept, withGateSectionOrder({ name: CATALOG_SECTION, text: catalog, interpolate: false }, CATALOG_SECTION_ORDER)]",
+    "replacement": "    ? [...kept, { name: CATALOG_SECTION, text: catalog, interpolate: false }]",
+    "probe": "import assert from \"node:assert/strict\";\nimport { applyAssembly, CATALOG_SECTION } from \"./lib/sections.js\";\nimport { CATALOG_SECTION_ORDER } from \"./lib/section-order.js\";\nconst gate = {\n  attach: async () => {},\n  ensureSkills: async () => {},\n  reapply: async () => ({}),\n  recordSections: () => {},\n  planSections: () => ({ shouldDrop: () => false }),\n  catalogFor: () => \"<gate-catalog>x</gate-catalog>\",\n  skillSections: async () => [{ name: \"gate-skill:alpha\", text: \"b\", interpolate: false, order: 1000001 }],\n};\nconst out = await applyAssembly({ gate, agent: { id: \"a\" }, assembly: { sections: [{ name: \"custom\", order: 1, text: \"c\" }] } });\nconst catalog = out.sections.find((s) => s.name === CATALOG_SECTION);\nassert.ok(catalog, \"目录段必须被注入\");\nassert.equal(Number.isFinite(catalog.order), true, \"目录段必须带有限 number 的 order：缺了宿主会投影出 order:undefined，整轮会话以 non-JSON-serializable 失败\");\nassert.equal(catalog.order, CATALOG_SECTION_ORDER, \"目录段 order 必须是保留带常量\");\nconsole.log(\"PROBE OK HF-7\");"
+  },
+  {
     "id": "I-10",
     "kind": "invariant",
     "title": "I-10 读策略先剥 BOM；解析失败进入未读态，绝不空模板覆盖",
