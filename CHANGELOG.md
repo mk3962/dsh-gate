@@ -32,9 +32,21 @@
 - **数据面不变**：策略文件 `gate.json`（v3）、控制面 HTTP 路由表与门控四件套工具（`gate_status` / `gate_search` / `gate_load` / `gate_invoke`）均无改动，回退到 0.9.0 不需要数据迁移。
 - **回退边界**：回退即把版本锚点连同两条区间一起退回 0.9.0 的取值，不在运行时保留双轨分支。
 
-### 五、同版本并行条目（分票交付）
+### 五、`ctx.emit` 聚合错误记账与 waterfall 注销语义
 
-- 本分支只承载「区间收窄 + 版本锚点同步」这一票；同一 0.10.0 版本内的 `ctx.emit` `AggregateError` 记账与 waterfall 注销语义（#04）、宿主契约探测改显式失败（#05）由各自分支交付，集成后并入本段。
+- **`ctx.emit` 回退分支识别 `AggregateError`**：alpha.4 起 `ctx.emit` 跑完全部监听者后把同步错误聚合成一条 `AggregateError` 抛出，旧实现只取 `error.message`，N 个监听者失败会塌成 1 条且只剩宿主套话。现在逐成员记入 `failed`（带 `error[i]` 前缀保住归因与顺序）。
+- **不虚报送达**：聚合抛出后宿主不再报告成功投递数，`delivered` 记 0、`listeners` 取「至少这么多位出过手」的下界——宁可少报，绝不虚报「已送达」。
+- **跨 realm 兜底**：聚合错误按 `instanceof` + `name === "AggregateError"` 双判据识别（宿主 dist 与插件各持一份 Error 构造器时 `instanceof` 会假阴性）；`errors` 为空数组时退回单条 message，不冒充逐监听器归因。
+- **waterfall 注销跳过**：自建 per-listener `next` 链经复核已与 alpha.4「分发中途注销的监听器跳过、其回调改调 next」语义一致——序号按 `index+1` 单步推进、守卫用局部 `called` 闭包，两者不共享状态，故「注销跳过」与「重复 next」天然不冲突。本版本在该处只补测试、未改实现。
+- **已知信息损失**：宿主对「钩子已注销 → 代调 next」与「钩子活着但立刻调 next」给出完全相同的可观察信号，`delivered` 无法精确排除被跳过的监听器；区分需读宿主私有字段，属实现耦合，故只保证 `delivered ≤ listeners`。
+
+### 六、宿主契约探测改为显式失败
+
+- **不再静默降级**：会话 surface 节点（`session.surface.nodes`）、事件读取（`session.eventAt`）、工具视图（`tools.view`）、执行器选择（`tools.selectExecutor`）、loader 条目（`loader.entries`）五项从「探测不到返回空 / 降级」改为抛出带 `contractItem` 的可诊断错误，错误信息点名缺失的契约项。
+- **动机**：fail-soft 的失败表现为上下文重复注入或功能缺失而非报错，任何既有测试都不会变红，「测试全绿」无法作为适配正确的证据。
+- **`tools.view.visible` 一并收紧**：票面只列 `tools.view`，但可见名的形状校验是同一契约项的子项，无法只改一半；形状不认识即抛 `tools.view.visible`。
+- **`selectExecutor` 的契约粒度停在「能力」**：缺服务 / 缺方法 / 读取抛错即抛错；能力在但该 agent 未选中执行器仍返回 `undefined`，交 `detectExecutor` 判 `unknown`。理由是没有执行器时的 fail-open 是 PTC 判定的硬前提，若把「未选中」也当契约漂移，会在未 attach 的 agent 上炸掉 planFor / snapshot。
+- **未纳入范围**：`lib/mcp.js` 有自己的已知降级口径，本版本未动。
 
 ## [0.9.0] — 2026-11-30
 

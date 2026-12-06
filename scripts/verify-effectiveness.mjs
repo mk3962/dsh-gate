@@ -34,6 +34,15 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(HERE, "..");
 const PREFIX = "dsh-gate-verify-";
 
+/** 标题行的版本号从 package.json 读，避免发版后硬编码文案漂移。 */
+function pkgVersion(root) {
+  try {
+    return JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).version || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 function parseArgs(argv) {
   const out = { root: DEFAULT_ROOT, strict: false, only: undefined, list: false, json: undefined, keep: false, timeout: 15000 };
   for (let i = 0; i < argv.length; i += 1) {
@@ -134,7 +143,7 @@ async function main() {
     rmSync(resolved, { recursive: true, force: true });
   };
 
-  console.log("dsh-gate 0.6.0 · 定点破坏有效性自检");
+  console.log("dsh-gate " + pkgVersion(root) + " · 定点破坏有效性自检");
   console.log("仓库: " + root);
   console.log("沙箱: " + base + (args.keep ? "（保留）" : "（结束删除）"));
   console.log("用例: " + selected.length + " / " + all.length);

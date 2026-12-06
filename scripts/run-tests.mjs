@@ -19,7 +19,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import os from "node:os";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -53,6 +53,15 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 const ROOT = args.root;
+
+/** 标题行的版本号从 package.json 读，避免发版后硬编码文案漂移。 */
+function pkgVersion(root) {
+  try {
+    return JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).version || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
 const REGISTRY_URL = pathToFileURL(path.join(HERE, "test-suites.mjs")).href;
 
 function listDir(rel, suffix) {
@@ -246,7 +255,7 @@ async function main() {
     plan.push({ entry, skip });
   }
 
-  console.log("dsh-gate 0.6.0 · 扫描式测试运行器");
+  console.log("dsh-gate " + pkgVersion(ROOT) + " · 扫描式测试运行器");
   console.log("仓库: " + ROOT);
   console.log("套件: " + plan.length + "（必过注册 " + must.length + "，探测排除 " + probe.length + "）  预算: 总 " + (Number.isFinite(budget) ? fmtMs(budget) : "不限") + " / 单文件 " + fmtMs(fileBudget));
   console.log("");
