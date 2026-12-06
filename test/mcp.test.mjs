@@ -8,7 +8,7 @@
  *  3) manager.mount 的三道冲突（已挂同名 / 工具命名空间被占 / loader 行同 serverName）、模块缺失、
  *     启动失败、连不上（挂上但无工具）全部降级成结果对象：不 throw 到 gate 主链路。
  *  4) unmount 调 dispose、update = 卸载+重挂、list 同时给 owned 与 external、state 三态可查；
- *     宿主服务打坏（tools.view / loader.entries / logger）时仍然给结果，不炸。
+ *     宿主服务打坏（tools.registrations / tools.names / loader.entries / logger）时仍然给结果，不炸。
  *
  * 假宿主只模拟本模块用到的宿主面（ctx.loader.import / ctx.loader.entries / ctx.plugin / ctx.tools），
  * 不模拟 gate，也不依赖 asar 里的真 mcp-client。
@@ -24,7 +24,7 @@ const ok = (label) => { passed += 1; console.log("  ok    " + label); };
 
 /**
  * 假宿主：
- *  - ctx.tools.register 进 registrations；view() 读它（toolsBroken 时抛）。
+ *  - ctx.tools.register 进 registrations；工具视图由 registrations.getAll + names 重建（toolsBroken 时抛）。
  *  - ctx.loader.import 只认 MCP_CLIENT_MODULE；module/moduleError 控制返回值。
  *  - ctx.plugin 记录 (plugin, config)，默认同步跑 plugin.apply（与真宿主一样把工具注册进来），
  *    startupFailure 时返回一个 reject 的 thenable fiber（真 cordis 的 await 语义）。
@@ -50,9 +50,10 @@ const makeFakeHost = (options) => {
     disposers.set(config.serverName, dispose);
   };
 
-  // 坏宿主：只有 view 抛错，register 仍走共享宿主（模拟宿主接口在升级后变脸）。
+  // 坏宿主：工具视图读法抛错（alpha.4 面：registrations.getAll / names 缺任一即契约错），
+  // register 仍走共享宿主（模拟宿主接口在升级后变脸）。
   const tools = opts.toolsBroken === true
-    ? { view() { throw new Error("tools.view 坏了"); }, register: host.tools.register.bind(host.tools) }
+    ? { names() { throw new Error("tools.names 坏了"); }, register: host.tools.register.bind(host.tools) }
     : host.tools;
 
   const ctx = {
@@ -318,12 +319,13 @@ const makeFakeHost = (options) => {
   assert.equal(manager.list()[0].toolCount, 1);
   ok("mount：挂上但无工具 → ok:true/state=unavailable/带 warning，登记保留；重连后自动翻 owned");
 
-  // 工具数不能只看 visible：没有活跃会话/被 restriction 藏起来时，registered（knownNames）
+  // 工具数不能只看 visible：没有活跃会话/被 restriction 藏起来时，注册面（names().known）
   // 仍然证明服务器已连上。真机事故：面板 MCP 行显示已挂载但工具数恒 0。
   const known = new Set();
   const hiddenCtx = {
     tools: {
-      view() { return { visible: new Map(), knownNames: known }; },
+      registrations: { getAll() { return []; }, get() { return undefined; } },
+      names() { return { restrictable: new Set(), known }; },
       register() { return () => {}; },
     },
     loader: {
@@ -337,9 +339,9 @@ const makeFakeHost = (options) => {
   assert.equal(hiddenMount.state, "unavailable", "刚挂上还没有工具 → unavailable");
   known.add("mcp__hidden__probe");
   const hiddenRow = hiddenManager.list()[0];
-  assert.equal(hiddenRow.toolCount, 1, "visible 为空但 knownNames 有 mcp__hidden__* → 工具数仍是 1");
+  assert.equal(hiddenRow.toolCount, 1, "visible 为空但 names().known 有 mcp__hidden__* → 工具数仍是 1");
   assert.equal(hiddenRow.state, "owned", "注册过工具就翻成 owned，不受 restriction 影响");
-  ok("toolCount：visible 被隐藏时退回 knownNames 计数（面板不再恒 0）");
+  ok("toolCount：visible 被隐藏时退回 names().known 计数（面板不再恒 0）");
 }
 
 // ── 9. mount：启动抛错 / ctx.plugin 抛错 → 降级 + 清理，不 throw ───────────────
@@ -481,7 +483,7 @@ const makeFakeHost = (options) => {
   ok("list：owned+external 合并、字段齐、toolCount 按 mcp__<name>__* 可见名计数");
 }
 
-// ── 14. 宿主服务打坏：tools.view / loader.entries / logger 都不炸 ──────────────
+// ── 14. 宿主服务打坏：工具视图读法 / loader.entries / logger 都不炸 ─────────────
 {
   const blind = makeFakeHost({ toolsBroken: true, entriesBroken: true });
   const blindManager = createMcpManager({ ctx: blind.ctx, logger: blind.logger });
@@ -491,10 +493,10 @@ const makeFakeHost = (options) => {
   assert.equal(mounted.toolCount, 0);
   const rows = blindManager.list();
   assert.equal(rows.length, 1);
-  assert.equal(rows[0].toolCount, 0, "拿不到 view 时 toolCount 就是 0，不抛");
+  assert.equal(rows[0].toolCount, 0, "拿不到工具视图时 toolCount 就是 0，不抛");
   assert.equal(blindManager.state("anything"), undefined);
   const second = await blindManager.mount("blind2", { command: "npx" });
-  assert.equal(second.ok, true, "knownNames 拿不到就不判工具命名空间冲突（降级放行）");
+  assert.equal(second.ok, true, "注册面读不到就不判工具命名空间冲突（降级放行）");
 
   const noisy = makeFakeHost();
   const throwingLogger = createMcpManager({ ctx: noisy.ctx, logger: { warn() { throw new Error("logger down"); } } });
@@ -508,7 +510,7 @@ const makeFakeHost = (options) => {
   assert.equal(noView.ok, true);
   assert.equal(noView.state, "unavailable", "宿主没有 tools 服务时按 toolCount=0 降级");
   assert.deepEqual(noToolsManager.list()[0].toolCount, 0);
-  ok("降级：tools.view / loader.entries / logger / 无 tools 服务全都不抛，结果对象照给");
+  ok("降级：工具视图读法 / loader.entries / logger / 无 tools 服务全都不抛，结果对象照给");
 }
 
 // ── 15. disposeAll：逐个卸载，失败收集不抛，重复调用幂等 ───────────────────────

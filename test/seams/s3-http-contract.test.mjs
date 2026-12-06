@@ -700,7 +700,7 @@ await check("POST /policy：合法新增导入路径落盘（不要求目录存�
     assert.equal(outcome.json.ok, true);
     const saved = JSON.parse(fs.readFileSync(env.policyFile, "utf8"));
     assert.deepEqual(saved.skills.imports, [{ id: "shared", path: "./skills/shared" }], "路径原样落盘（不解析成绝对路径）");
-    assert.equal(saved.skills.activationRelay, true, "未提交的 skills 开关按默认值补齐");
+    assert.equal(saved.skills.activationRelay, false, "未提交的 skills 开关按默认值补齐（alpha.4 起 relay 默认关）");
     assert.equal(saved.skills.activationPromote, true);
   } finally { cleanup(env); }
 });

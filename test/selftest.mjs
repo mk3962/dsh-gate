@@ -463,9 +463,9 @@ await check("preset 平面：overrides 点名后真正受管（进按需 + 被 r
   assert.ok(status.onDemandNames.includes("pwsh"), "onDemand=" + JSON.stringify(status.onDemandNames));
   assert.ok(status.residentNames.includes("read"), "read 显式常驻");
   assert.ok(status.gated > 0, "点名过的要真被藏掉");
-  const view = presetHost.tools.view(presetHost.agent);
-  assert.ok(!view.visible.has("pwsh"), "restrict 之后 pwsh 必须从 agent 视图消失");
-  assert.ok(view.visible.has("read"), "常驻的 read 必须还在");
+  const visible = presetHost.tools.visible(presetHost.agent);
+  assert.ok(!visible.has("pwsh"), "restrict 之后 pwsh 必须从 agent 视图消失");
+  assert.ok(visible.has("read"), "常驻的 read 必须还在");
   assert.ok(presetHost.restrictions().length > 0, "必须真调用 restrict");
   // 收拾干净，别把 restriction 泄漏给后续用例
   await gate2.release(presetHost.agent);

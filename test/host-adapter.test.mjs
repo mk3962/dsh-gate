@@ -1,13 +1,14 @@
 /**
  * D14：所有「只有宿主知道」的读取都走这一层。
- * 本测试用假宿主锁定三件事：能力探测只一次、四项契约探测缺失即抛错（票 05）、派发隔离且不吞监听者。
+ * 本测试用假宿主锁定四件事（基线 dsh-tools 0.2.3-alpha.4）：能力探测只一次、
+ * 工具视图必需的 registrations / names 读法缺失即抛错（票 05）、执行器判据改由根注册表条目推断、
+ * 派发隔离且不吞监听者。
  */
 import assert from "node:assert/strict";
 import {
-  NATIVE_EXECUTOR_CLASS,
-  PTC_EXECUTOR_CLASS,
   RUN_CODE_TOOL_NAME,
   createHostAdapter,
+  readToolView,
 } from "../lib/host-adapter.js";
 
 const results = [];
@@ -24,9 +25,26 @@ function logger() {
   return { lines, warn: (text) => lines.push(String(text)) };
 }
 
-class PtcExecutor { constructor() { this.constructorTag = PTC_EXECUTOR_CLASS; } }
-class NativeToolExecutor { constructor() { this.constructorTag = NATIVE_EXECUTOR_CLASS; } }
-class MysteryExecutor {}
+/**
+ * alpha.4 形状的最小 tools 服务：registrations.getAll/get、names、根 getAll。
+ * 只给这几张面 —— 旧宿主上的 view / selectExecutor 故意不给，读它们会当场抛契约错。
+ */
+function fakeTools(spec) {
+  const source = spec || {};
+  // 每个面都必须暴露成函数（alpha.4 的服务方法是函数）；给的是值或函数都能吃。
+  const value = (key, fallback) => {
+    const raw = source[key] === undefined ? fallback : source[key];
+    return typeof raw === "function" ? raw : () => raw;
+  };
+  return {
+    registrations: {
+      getAll: value("visible", []),
+      get: value("get", undefined),
+    },
+    names: value("names", { restrictable: new Set(), known: new Set() }),
+    getAll: value("root", []),
+  };
+}
 
 function fakeCtx(overrides) {
   return Object.assign({
@@ -42,7 +60,9 @@ check("能力探测只一次：成功与失败都缓存，缺能力告警一次"
   const ctx = fakeCtx({
     get: (name) => {
       calls += 1;
-      return name === "tools" ? { view: () => ({ knownNames: new Set(["read"]) }) } : undefined;
+      return name === "tools"
+        ? fakeTools({ visible: [{ name: "read" }], names: { restrictable: new Set(["read"]), known: new Set(["read"]) } })
+        : undefined;
     },
   });
   const log = logger();
@@ -58,55 +78,114 @@ check("能力探测只一次：成功与失败都缓存，缺能力告警一次"
   assert.match(log.lines[0], /agentPresets\.acquireScope/);
 });
 
-check("工具视图两条读法：ctx.get('tools') 优先，ctx.tools 兜底", () => {
+check("工具视图两条读法：ctx.get('tools') 优先、ctx.tools 兜底，由 registrations/names 重建", () => {
   const viaGet = createHostAdapter(fakeCtx({
-    get: () => ({ view: () => ({ knownNames: new Set(["read", "pwsh"]), visible: new Map([["read", {}]]) }) }),
+    get: () => fakeTools({
+      visible: [{ name: "read" }],
+      names: { restrictable: new Set(["read", "pwsh"]), known: new Set(["read", "pwsh"]) },
+    }),
   }));
-  assert.deepEqual([...viaGet.knownNames(undefined)].sort(), ["pwsh", "read"]);
-  assert.deepEqual([...viaGet.visibleNames(undefined)], ["read"]);
+  assert.deepEqual([...viaGet.knownNames(undefined)].sort(), ["pwsh", "read"], "known 直取 names()");
+  assert.deepEqual([...viaGet.visibleNames(undefined)], ["read"], "visible 来自 registrations.getAll");
 
   const viaCtx = createHostAdapter(fakeCtx({
-    tools: { view: () => ({ knownNames: new Set(["todo_write"]), visible: new Set(["todo_write"]) }) },
+    tools: fakeTools({ visible: [{ name: "todo_write" }], names: { restrictable: new Set(), known: new Set(["todo_write"]) } }),
   }));
   assert.deepEqual([...viaCtx.knownNames(undefined)], ["todo_write"]);
-  assert.deepEqual([...viaCtx.visibleNames(undefined)], ["todo_write"], "可迭代集合也认");
+  assert.deepEqual([...viaCtx.visibleNames(undefined)], ["todo_write"]);
 
-  // 票 05：tools.view 是必需契约 —— 缺失/抛错都必须显式失败并点名，不再退化成 undefined。
-  const broken = createHostAdapter(fakeCtx({ tools: { view: () => { throw new Error("宿主形状变了"); } } }));
-  assert.throws(() => broken.toolView(undefined), /tools\.view.*宿主形状变了/, "读取抛错必须带出原始原因");
-  assert.throws(() => broken.knownNames(undefined), /tools\.view/);
+  // 票 05：registrations.getAll / names 是必需契约 —— 缺失、非数组、非 Set 都必须显式失败并点名。
+  const broken = createHostAdapter(fakeCtx({
+    tools: fakeTools({ visible: () => { throw new Error("宿主形状变了"); } }),
+  }));
+  // getAll 自己抛的运行时错误（如无可用根）原样上抛：那是真实运行态，不伪装成契约漂移。
+  assert.throws(() => broken.toolView(undefined), /宿主形状变了/, "读取抛错必须带出原始原因");
+  assert.throws(() => broken.knownNames(undefined), /宿主形状变了/);
+
+  const noNames = createHostAdapter(fakeCtx({ tools: { registrations: { getAll: () => [] } } }));
+  assert.throws(() => noNames.toolView(undefined), /tools\.names/, "缺 names 读法要点名");
+
+  const notArray = createHostAdapter(fakeCtx({ tools: fakeTools({ visible: () => new Map([["read", {}]]) }) }));
+  assert.throws(() => notArray.toolView(undefined), /tools\.registrations\.getAll.*不是数组/);
+
+  const looseSets = createHostAdapter(fakeCtx({
+    tools: fakeTools({ names: { restrictable: ["read"], known: ["read"] } }),
+  }));
+  assert.throws(() => looseSets.toolView(undefined), /tools\.names.*Set/, "非 Set 不得退化成空集合");
+
+  // alpha.4 允许多定义同名出现在注册面；不同定义对象就是宿主歧义，当场抛而不是静默取其一。
+  const ambiguous = createHostAdapter(fakeCtx({
+    tools: fakeTools({ visible: () => [{ name: "read", id: 1 }, { name: "read", id: 2 }] }),
+  }));
+  assert.throws(() => ambiguous.toolView(undefined), /宿主歧义.*read/);
+
   assert.throws(
     () => createHostAdapter(fakeCtx({})).toolView(undefined),
-    /tools\.view/,
-    "没有 tools 服务同样点名 tools.view",
+    /宿主契约缺失 — tools\.registrations/,
+    "没有 tools 服务同样点名必需契约项",
   );
 });
 
-check("执行器三路：类名优先 → describe().schemas → 判不出就 unknown", () => {
-  const make = (executor) => createHostAdapter(fakeCtx({
-    tools: { selectExecutor: () => executor },
-  }));
-  assert.deepEqual(make(new PtcExecutor()).detectExecutor(undefined), { kind: "ptc", reason: "constructor" });
-  assert.deepEqual(make(new NativeToolExecutor()).detectExecutor(undefined), { kind: "native", reason: "constructor" });
+check("readToolView 是纯函数：直接吃 tools 服务，不依赖插件 ctx", () => {
+  const view = readToolView(fakeTools({
+    visible: [{ name: "read" }, { name: "pwsh" }],
+    names: { restrictable: new Set(["read"]), known: new Set(["read", "pwsh"]) },
+  }), undefined);
+  assert.deepEqual([...view.visible.keys()], ["read", "pwsh"]);
+  assert.deepEqual([...view.restrictableNames], ["read"]);
+  assert.deepEqual([...view.knownNames].sort(), ["pwsh", "read"]);
+  assert.throws(() => readToolView(undefined, undefined), (error) => {
+    assert.equal(error.name, "HostContractError", "必须带契约错形状，方便调用方分支");
+    assert.equal(error.contractItem, "tools.registrations");
+    return true;
+  });
+});
 
-  const bySchemas = make({ describe: () => ({ schemas: [{ name: RUN_CODE_TOOL_NAME }] }) });
-  assert.deepEqual(bySchemas.detectExecutor(undefined), { kind: "ptc", reason: "schemas" });
-  const manySchemas = make({ describe: () => ({ schemas: [{ name: "read" }, { name: "write" }] }) });
-  assert.deepEqual(manySchemas.detectExecutor(undefined), { kind: "native", reason: "schemas" });
-
-  // 票 05：selectExecutor **能力**是必需契约 —— 服务缺失、方法缺失、读取抛错都抛错并点名。
-  // 但「能力在、这个 agent 没选中执行器」仍按工单 07 的硬前提 fail-open（unknown），不猜；
-  // 「选出了却认不出来」同样是 unknown —— 那属于宿主实现差异，不是契约漂移。
-  assert.throws(() => createHostAdapter(fakeCtx({})).selectExecutor(undefined), /tools\.selectExecutor/, "没有 tools 服务");
-  assert.throws(
-    () => createHostAdapter(fakeCtx({ tools: { view: () => ({ visible: new Map(), knownNames: new Set() }) } })).selectExecutor(undefined),
-    /tools\.selectExecutor/,
-    "有 tools 服务但没 selectExecutor 方法",
+check("执行器判据：根注册表条目数（一条 run_code ⇒ ptc，多条 ⇒ native，其余 unknown）", () => {
+  const make = (root) => createHostAdapter(fakeCtx({ tools: fakeTools({ root }) }));
+  assert.deepEqual(make([{ name: RUN_CODE_TOOL_NAME }]).detectExecutor(undefined), { kind: "ptc", reason: "root-entries" });
+  assert.deepEqual(
+    make([{ name: "read" }, { name: "write" }]).detectExecutor(undefined),
+    { kind: "native", reason: "root-entries" },
   );
-  assert.deepEqual(make(undefined).detectExecutor(undefined), { kind: "unknown", reason: "no-executor" }, "能力在但没选中 ⇒ fail-open");
-  assert.deepEqual(make(new MysteryExecutor()).detectExecutor(undefined), { kind: "unknown", reason: "unrecognized-executor" });
-  const throwing = make({ describe: () => { throw new Error("describe 炸了"); } });
-  assert.deepEqual(throwing.detectExecutor(undefined), { kind: "unknown", reason: "unrecognized-executor" });
+  assert.deepEqual(make([]).detectExecutor(undefined), { kind: "unknown", reason: "empty-root" }, "装了根但空 ⇒ 不许猜 native");
+  assert.deepEqual(
+    make([{ name: "read" }]).detectExecutor(undefined),
+    { kind: "unknown", reason: "unrecognized-root" },
+    "恰好一条但不是 run_code：形状不认识，fail-open",
+  );
+
+  // alpha.4 删了 selectExecutor：判据只剩根注册表。无可用根（服务缺失 / 没有 getAll /
+  // ToolRegistryUnavailableError）一律 unknown(no-root) —— 认不出来就不猜，也不当成契约漂移。
+  assert.deepEqual(createHostAdapter(fakeCtx({})).detectExecutor(undefined), { kind: "unknown", reason: "no-root" }, "没有 tools 服务");
+  assert.deepEqual(
+    createHostAdapter(fakeCtx({ tools: { names: () => ({ restrictable: new Set(), known: new Set() }) } })).detectExecutor(undefined),
+    { kind: "unknown", reason: "no-root" },
+    "有 tools 服务但没 getAll 读法",
+  );
+  const unavailable = fakeTools({
+    root: () => {
+      const error = new Error("no tool registry available");
+      error.name = "ToolRegistryUnavailableError";
+      error.code = "TOOL_REGISTRY_UNAVAILABLE";
+      throw error;
+    },
+  });
+  assert.deepEqual(
+    createHostAdapter(fakeCtx({ tools: unavailable })).detectExecutor(undefined),
+    { kind: "unknown", reason: "no-root" },
+    "ToolRegistryUnavailableError 归 unknown(no-root)",
+  );
+});
+
+check("toolDefinition：注册面单条读取，读不到返回 undefined（供转发 pipeline 的 source.get）", () => {
+  const definition = { name: "read", execute: () => "ok" };
+  const adapter = createHostAdapter(fakeCtx({
+    tools: fakeTools({ get: (name) => (name === "read" ? definition : undefined) }),
+  }));
+  assert.equal(adapter.toolDefinition(undefined, "read"), definition);
+  assert.equal(adapter.toolDefinition(undefined, "nope"), undefined);
+  assert.equal(createHostAdapter(fakeCtx({})).toolDefinition(undefined, "read"), undefined, "没有 tools 服务也不抛");
 });
 
 check("隔离派发：一个监听者抛错不影响其余，回执计数准确", () => {

@@ -42,11 +42,32 @@
 
 ### 六、宿主契约探测改为显式失败
 
-- **不再静默降级**：会话 surface 节点（`session.surface.nodes`）、事件读取（`session.eventAt`）、工具视图（`tools.view`）、执行器选择（`tools.selectExecutor`）、loader 条目（`loader.entries`）五项从「探测不到返回空 / 降级」改为抛出带 `contractItem` 的可诊断错误，错误信息点名缺失的契约项。
+- **不再静默降级**：会话 surface 节点（`session.surface.nodes`）、事件读取（`session.eventAt`）、工具视图、执行器判定、loader 条目（`loader.entries`）五项从「探测不到返回空 / 降级」改为抛出带 `contractItem` 的可诊断错误，错误信息点名缺失的契约项。
 - **动机**：fail-soft 的失败表现为上下文重复注入或功能缺失而非报错，任何既有测试都不会变红，「测试全绿」无法作为适配正确的证据。
-- **`tools.view.visible` 一并收紧**：票面只列 `tools.view`，但可见名的形状校验是同一契约项的子项，无法只改一半；形状不认识即抛 `tools.view.visible`。
-- **`selectExecutor` 的契约粒度停在「能力」**：缺服务 / 缺方法 / 读取抛错即抛错；能力在但该 agent 未选中执行器仍返回 `undefined`，交 `detectExecutor` 判 `unknown`。理由是没有执行器时的 fail-open 是 PTC 判定的硬前提，若把「未选中」也当契约漂移，会在未 attach 的 agent 上炸掉 planFor / snapshot。
-- **未纳入范围**：`lib/mcp.js` 有自己的已知降级口径，本版本未动。
+- **视图面形状一并收紧**：可见名的形状校验与视图读取是同一契约项的子项，无法只改一半；`restrictable` / `known` 不是原生 `Set` 即抛错。
+- **未纳入范围**：`lib/mcp.js` 有自己的已知降级口径（读不到视图才退回 `ctx.tools.getAll(scope)` 的可见名兜底并只告警一次），本版本未动。
+
+### 七、工具视图与执行器判据迁到 alpha.4 新面（`tools.view` / `tools.selectExecutor` 已删除）
+
+alpha.4 的 `ToolsService` 公开面只剩 `isEmpty / admits / candidates / candidate / names() / register / include / restrict / get / getAll / setRoot / setEnvironments / execute / guard / checkGuards`，`view` 与 `selectExecutor` **彻底移除**。0.10.0 的第一次打包把这两项当「契约缺失」硬失败，直接导致插件启动即退场（见票 07 验收 9 FAIL）。本节是修正后的定稿口径。
+
+- **视图重建（`lib/host-adapter.js` 新增 `readToolView(tools, scope)`）**：alpha.4 的 dist 上 `tools.registrations` / `tools.names(scope)` / `tools.visible(scope)` / `tools.registered(name, scope)` 是**普通可读成员**（TS `private` 仅在类型层，编译后是普通原型方法），宿主自己就通过 `ctx.systemPrompt.tools` 回调读 `names(scope).known` 取 `knownNames`。映射关系：
+  - 旧 `view.visible` ← `tools.registrations.getAll(scope)`（走 `visible(scope)`，**不需要根注册表**）；同名不同定义对象视为宿主歧义，当场抛错而不是悄悄取第一条。
+  - 旧 `view.restrictableNames` ← `tools.names(scope).restrictable`；旧 `view.knownNames` ← `tools.names(scope).known`；`own = known − restrictable`。
+- **保留导出形状、只换实现**：`toolView(agent)` 仍返回 `{ visible, restrictableNames, knownNames }`，因此 `lib/gate.js` 的 `globalView / ownNamesOf / visibleOf / scopedViewOf / narrowPassThroughFor / reapply` 与 `lib/upstream.js` 的 `computeSurface` 全部无需改语义。
+- **新增 `toolDefinition(agent, name)`**：读 `tools.registrations.get(name, scope)`，读不到返回 `undefined`（不抛），供自建 pipeline 的 source 使用。
+- **PTC 判据换成根条目（`detectExecutor`）**：旧判据（`constructor.name === "PtcExecutor"` → `describe().schemas` 恰只一条 `run_code`）在 alpha.4 全部失效（类名改为 `PtcToolRegistry` / `NativeToolRegistry`，`describe()` 已删）。新判据读 `tools.getAll(agent)`：恰一条且名为 `run_code` ⇒ `ptc`（`reason: "root-entries"`）；多条 ⇒ `native`；空 ⇒ `unknown/empty-root`；恰一条非 `run_code` ⇒ `unknown/unrecognized-root`；抛 `ToolRegistryUnavailableError` ⇒ `unknown/no-root`。
+- **删除** `selectExecutor` 导出、`PTC_EXECUTOR_CLASS` / `NATIVE_EXECUTOR_CLASS` 常量与全部 `describe()` 判据；`RUN_CODE_TOOL_NAME` 保留（`restriction.js` 复用）。
+- **`restrict` 仍成立但有两条新约束**：必须 scoped ctx（无 scope 抛错）；`deny` / `allow` **点名 `run_code` 会无条件抛错**。`lib/restriction.js` 的 `normalizeTarget` 因此把 `run_code` 与 `protectedNames` 同级硬过滤。
+
+### 八、转发链与技能激活信号重写
+
+- **`ToolExecutionPipeline` 的 `source` 改为必需**：alpha.4 的 `new ToolExecutionPipeline(ctx, {})` 必抛，且 `executeToolBatch(input, pipeline)` 的第三参（并发函数）已删。`lib/gate.js` 改为懒建**全插件共用**的一条 pipeline，`source.get = host.toolDefinition`（宿主保证第二参就是 `exec.agent`，闭包里没有「当前 agent」可回退）；`callThroughOnce` 走 `executeToolBatch({ calls: [{ id: randomUUID(), name, arguments: JSON.stringify(payload) }], agent, signal }, pipeline)` 并取 `batch.results[0].result`。
+- **`pipelineApiOf` 改硬失败**：`@deepseek-ai/dsh-tools/pipeline` 缺 `executeToolBatch` / `ToolExecutionPipeline` 即抛带 `dsh-gate` 前缀的错误，不再 fail-soft。
+- **`exec.toolSet` → `exec.toolStep`**：`lib/proxy.js` 的 `gate.callThrough` 去掉第 5 实参；`ACTIVATION_SCHEMA` 与回执去掉 `conditional` 键。
+- **conditional 机制整体删除**：alpha.4 已移除 `register(tool, { when })`（第二参被静默丢弃）、`resolve()` / `executable()` / `definitions()` / `schemas()` / `ResolvedToolSet` / `ToolActivationContext` / `ToolActivationError`。`lib/gate.js` 删除 `conditionalNamesOf` 及其全部调用点（`callThrough` 的 conditional/stepToolSet 链、`loadSkill` 的 `conditionalBefore`、回执 `activation.conditional`）；`lib/activation.js` 头部前提注释整段重写为「技能名 → 族前缀 → 可放出名单」纯函数。
+- **未知工具提示改口径**：从「可能是 conditional 注册」改为「目标工具当前对该 agent 不可见/未注册：先 `gate_load` 或检查策略档位」。
+- **技能激活信号默认关闭**：alpha.4 删掉 `when` 门后，`relaySkillActivation` 补发的伪 `exec` 缺 `token` 等新形状字段，有写坏会话的风险。因此 `SKILLS_DEFAULTS.activationRelay` 从 `true` 改为 `false`，`normalizeSkillsConfig` / `lib/control/core.js` / `client/index.js` 三处口径统一为「**只有显式 `true` 才算开**」，`gate.js` 的判据同步为 `policy.skills.activationRelay !== true` 即返回 `mode: "off"` 空回执。`activationPromote` 仍默认开（放出即常驻，不再依赖宿主门）。
 
 ## [0.9.0] — 2026-11-30
 

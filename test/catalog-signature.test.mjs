@@ -33,7 +33,7 @@ import {
 } from "../lib/catalog.js";
 import { createGate } from "../lib/gate.js";
 import { mergePolicyFile, resolvePolicy } from "../lib/policy.js";
-import { makeHost, makeNativeExecutor, makePtcExecutor } from "./host.mjs";
+import { makeHost, makeNativeRoot, makePtcRoot } from "./host.mjs";
 
 let passed = 0;
 const ok = (label) => { passed += 1; console.log("  ok    " + label); };
@@ -198,24 +198,24 @@ const rigPolicy = (signatureSummary) => {
   if (signatureSummary !== undefined) raw.catalog = { signatureSummary };
   return resolvePolicy(raw, { dshHome: tmp() });
 };
-const rigOf = (executor, signatureSummary) => {
+const rigOf = (root, signatureSummary) => {
   const host = makeHost();
   registerTools(host);
-  host.setExecutor(host.agent, executor);
+  host.setRoot(root);
   const gate = createGate({ ctx: host.rootCtx, logger: host.logger, policy: rigPolicy(signatureSummary) });
   return { host, gate, agent: host.agent };
 };
 
 let ptcCatalog = "";
 {
-  const a = rigOf(makePtcExecutor(), { enabled: true, tools: ["web_fetch", "univer_doc"] });
+  const a = rigOf(makePtcRoot(), { enabled: true, tools: ["web_fetch", "univer_doc"] });
   await a.gate.attach(a.agent);
   ptcCatalog = await a.gate.catalogFor(a.agent);
   assert.ok(ptcCatalog.includes("- univer_doc(doc, sheet?)"), "PTC 冻结下目录要带签名：" + ptcCatalog.split(String.fromCharCode(10)).slice(0, 8).join(" | "));
   assert.ok(ptcCatalog.includes("- web_fetch(url)"), ptcCatalog);
   assert.equal(ptcCatalog.includes("[签名]"), true);
   // 同一策略 + 同一工具集再挂一套：逐字节一致。
-  const b = rigOf(makePtcExecutor(), { enabled: true, tools: ["univer_doc", "web_fetch"] });
+  const b = rigOf(makePtcRoot(), { enabled: true, tools: ["univer_doc", "web_fetch"] });
   await b.gate.attach(b.agent);
   assert.equal(await b.gate.catalogFor(b.agent), ptcCatalog, "同一策略 + 同一工具集重复渲染必须逐字节一致");
   await a.gate.release(a.agent);
@@ -224,10 +224,10 @@ let ptcCatalog = "";
 }
 
 {
-  const native = rigOf(makeNativeExecutor(), { enabled: true, tools: ["univer_doc", "web_fetch"] });
+  const native = rigOf(makeNativeRoot(), { enabled: true, tools: ["univer_doc", "web_fetch"] });
   await native.gate.attach(native.agent);
   const nativeCatalog = await native.gate.catalogFor(native.agent);
-  const baseline = rigOf(makeNativeExecutor(), undefined);
+  const baseline = rigOf(makeNativeRoot(), undefined);
   await baseline.gate.attach(baseline.agent);
   const baselineCatalog = await baseline.gate.catalogFor(baseline.agent);
   assert.equal(nativeCatalog.includes("[签名]"), false, "native 目录里不许有签名段");

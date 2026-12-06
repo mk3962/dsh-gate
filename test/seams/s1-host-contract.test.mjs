@@ -19,7 +19,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   makeHost,
-  makePtcExecutor,
+  makePtcRoot,
   createSessionStore,
   DISPATCH_BROADCAST,
   DISPATCH_ISOLATED,
@@ -27,6 +27,7 @@ import {
   TARGET_ALLOW,
 } from "../host.mjs";
 import { createGate } from "../../lib/gate.js";
+import { readToolView } from "../../lib/host-adapter.js";
 import { apply as applyGatePlugin } from "../../lib/index.js";
 import { resolvePolicy } from "../../lib/policy.js";
 import { mountTailGate } from "../../lib/prestep.js";
@@ -148,13 +149,13 @@ async function auditHandleIdentity({ makeHost: make }) {
 async function auditRestrictionAllow({ makeHost: make }) {
   const host = make();
   const agent = host.agent;
-  const knownBefore = [...host.tools.view(agent).knownNames].sort();
-  const handle = agent.ctx.tools.restrict({ allow: ["read", "write", "run_code"] });
+  const knownBefore = [...host.tools.names(agent).known].sort();
+  const handle = agent.ctx.tools.restrict({ allow: ["read", "write"] });
   assert.equal(handle.target.shape, TARGET_ALLOW);
-  assert.deepEqual(handle.target.names, ["read", "write"], "自有层（run_code）不得进白名单");
+  assert.deepEqual(handle.target.names, ["read", "write"]);
   // 自有层（run_code）不受 allow 收窄，所以视图里仍应有它。
   assert.deepEqual([...host.visibleOf(agent).keys()].sort(), ["read", "run_code", "write"], "放行形状收窄到白名单（自有层保留）");
-  assert.deepEqual([...host.tools.view(agent).knownNames].sort(), knownBefore, "放行形状不得改注册面");
+  assert.deepEqual([...host.tools.names(agent).known].sort(), knownBefore, "放行形状不得改注册面");
   assert.deepEqual(host.allowTargets(agent), [["read", "write"]]);
   handle();
   assert.equal(host.visibleOf(agent).has("read"), true);
@@ -177,33 +178,45 @@ async function auditProtected({ makeHost: make }) {
 
   const plain = make();
   assert.throws(() => plain.agent.ctx.tools.restrict({ deny: ["does_not_exist"] }), /unknown global tool/);
-  assert.throws(() => plain.agent.ctx.tools.restrict({ deny: ["run_code"] }), /unknown global tool/, "自有层不可限制");
+  // alpha.4：run_code 是 PTC 传输，deny / allow 点名它一律直接抛（不静默忽略）。
+  for (const filter of [{ deny: ["run_code"] }, { allow: ["run_code"] }]) {
+    const refusal = await expectRed("run-code-transport", () => Promise.resolve(plain.agent.ctx.tools.restrict(filter)));
+    assert.equal(refusal.red, true);
+    assert.equal(refusal.error.code, "RUN_CODE_NOT_RESTRICTABLE");
+  }
   assert.throws(() => plain.agent.ctx.tools.restrict({}), /requires/);
   assert.throws(() => plain.agent.ctx.tools.restrict({ deny: [], allow: [] }), /exactly one target shape/);
   assert.throws(() => plain.rootCtx.tools.restrict({ deny: ["read"] }), /agent-scoped/, "根 ctx 上限制必须直接抛");
 }
 
-/** 事实三：视图三件套与注册面。 */
+/** 事实三：工具视图（registrations / names / 全局层）与注册面。 */
 async function auditViews({ makeHost: make }) {
   const host = make({ preset: ["pwsh"] });
   const agent = host.agent;
-  const view = host.tools.view(agent);
+  // alpha.4 只给这几张面：可见定义数组、单条定义、names()、根 getAll。
+  const visible = host.tools.visible(agent);
+  assert.ok(visible instanceof Map);
+  const view = readToolView(host.tools, agent);
   assert.ok(view.visible instanceof Map);
-  assert.ok(view.registrations instanceof Map);
   assert.ok(view.restrictableNames instanceof Set);
   assert.ok(view.knownNames instanceof Set);
-  assert.equal(view.visible.has("pwsh"), true, "agent 视图含 preset 平面");
+  assert.deepEqual([...view.visible.keys()].sort(), [...visible.keys()].sort(), "重建视图与可见定义数组同源");
+  assert.equal(visible.has("pwsh"), true, "agent 视图含 preset 平面");
   assert.equal(view.restrictableNames.has("run_code"), false, "run_code 是自有层，不进可限制名单");
-  assert.equal(host.tools.view().visible.has("pwsh"), false, "全局视图看不到 preset 平面");
+  // alpha.4：known = restrictable ∪ 本层自有名字 —— run_code 落在差集里，闸门据此认自有层。
+  assert.equal(view.knownNames.has("run_code"), true, "run_code 在注册面、但不可被 restrict");
+  assert.equal(host.tools.visible().has("pwsh"), false, "全局层看不到 preset 平面");
+  assert.equal(host.tools.registrations.get("pwsh", agent).name, "pwsh", "单条注册面读取（转发 pipeline 的 source.get）");
+  assert.equal(host.tools.registrations.get("s1_absent", agent), undefined, "读不到就返回 undefined，不抛");
 
   const dispose = host.rootCtx.tools.register({ name: "s1_registered", description: "x", execute: async () => ({ content: [] }) });
-  assert.equal(host.tools.view(agent).visible.has("s1_registered"), true);
+  assert.equal(host.tools.visible(agent).has("s1_registered"), true);
   const row = lastRow(host.readLedger("lifecycle"));
   assert.equal(row.kind, "tool");
   assert.equal(row.surface, "tool");
   assert.equal(row.status, "registered");
   dispose();
-  assert.equal(host.tools.view(agent).visible.has("s1_registered"), false);
+  assert.equal(host.tools.visible(agent).has("s1_registered"), false);
   assert.equal(lastRow(host.readLedger("lifecycle")).status, "disposed");
 
   const routeDispose = host.rootCtx.registerSurface("route", "/api/dsh-gate/state", () => {});
@@ -508,9 +521,9 @@ await check("基线清单：18 术语 + 12 ADR + 16 不变量 + 6 条接缝入�
 
 const s1PolicyDir = (label) => fs.mkdtempSync(path.join(os.tmpdir(), "gate-s1-" + label + "-"));
 const s1Policy = (label, raw) => resolvePolicy(raw, { dshHome: s1PolicyDir(label) });
-const s1Rig = async ({ label, names, raw, executor }) => {
+const s1Rig = async ({ label, names, raw, root }) => {
   const host = makeHost({ names, id: label });
-  if (executor !== undefined) host.setExecutor(host.agent, executor);
+  if (root !== undefined) host.setRoot(root);
   const gate = createGate({ ctx: host.rootCtx, logger: host.logger, policy: s1Policy(label, raw) });
   await gate.attach(host.agent);
   return { host, gate, agent: host.agent };
@@ -603,7 +616,7 @@ await check("P2-1 冻结视图与快照一致：PTC 冻结下已加载工具仍�
   const { gate, agent } = await s1Rig({
     label: "p2-1",
     names: ["read", "todo_write", "gate_load"],
-    executor: makePtcExecutor(),
+    root: makePtcRoot(),
     raw: { defaults: { capability: 2, section: 1, skillpack: 2 } },
   });
   await gate.load(agent, ["todo_write"]);
@@ -651,7 +664,7 @@ await check("P2-5 gate_invoke 禁止自调转发", async () => {
 await check("P0 实机回归：restrict 与 disposer 同步派发 tools/change 时 gate_invoke 正常转发且无句柄泄漏", async () => {
   const host = makeHost({ id: "p0-reentry-e2e" });
   const agent = host.agent;
-  host.setExecutor(agent, makePtcExecutor());
+  host.setRoot(makePtcRoot());
 
   // 模拟真实 DSH 0.2.2-rc.1 宿主：tools.restrict() 与其返回的 disposer 均同步派发 internal/dispatch tools/change。
   let syncDispatchCount = 0;

@@ -488,7 +488,7 @@ export function panelFixtures() {
       enabled: true,
       passthrough: false,
       frozen: false,
-      executor: { kind: "run_code" },
+      executor: { kind: "ptc", reason: "root-entries" },
       tiers: { capability: 2, section: 1, skillpack: 2 },
       counts: { tools: 2, sections: 0, skills: 0 },
       loaded: [],

@@ -2831,7 +2831,9 @@ window.__ModuleLoader__.load({
         const takeover = draft.takeover === undefined ? takeoverBase : draft.takeover === true;
         const policyBlock = isObject(props.snapshot.data.policy) && isObject(props.snapshot.data.policy.content) ? props.snapshot.data.policy.content : {};
         const policySkills = isObject(policyBlock.skills) ? policyBlock.skills : {};
-        const relayBase = isObject(payload && payload.activationRelay) ? payload.activationRelay.enabled === true : (payload && payload.activationRelay !== undefined ? payload.activationRelay === true : policySkills.activationRelay !== false);
+        // relay 默认关（alpha.4 的 when 门已删，伪 exec 缺 token 有写坏会话的风险）：
+        // 三条来源一律「只有显式 true 才算开」，与 policy-schema / gate.js 同一口径。
+        const relayBase = isObject(payload && payload.activationRelay) ? payload.activationRelay.enabled === true : (payload && payload.activationRelay !== undefined ? payload.activationRelay === true : policySkills.activationRelay === true);
         const relay = isObject(draft.skillsConfig) && draft.skillsConfig.activationRelay !== undefined ? draft.skillsConfig.activationRelay === true : relayBase;
         const promoteBase = isObject(payload && payload.activationPromote) ? payload.activationPromote.enabled === true : (payload && payload.activationPromote !== undefined ? payload.activationPromote === true : policySkills.activationPromote !== false);
         const promote = isObject(draft.skillsConfig) && draft.skillsConfig.activationPromote !== undefined ? draft.skillsConfig.activationPromote === true : promoteBase;

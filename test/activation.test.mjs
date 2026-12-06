@@ -65,17 +65,19 @@ assert.deepEqual(familyToolNames("browser", bskNames), ["browser_open"],
   "技能名 browser（没有显式别名）仍按首段走，别把别名算进来");
 ok("显式别名族：browser-skill → bsk 的成员判据");
 
-// ---- 3) 族内全放（0.5.6）：不再要求「我们认出了它的 when」 ----
-const conditional = new Set(["univer_status", "univer_api", "office_render"]);
+// ---- 3) 族内全放（0.5.6）：不要求宿主侧有条件注册 ----
+// alpha.4 起 conditional 注册（when / resolve / executable / toolSet）整体灭失，
+// pickPromotable 只认「注册在案 + 族内 + 没被 explicit off + 还没常驻」。
 let picked = pickPromotable({ skillName: "univer", names });
 assert.deepEqual(picked, ["univer", "univer_api", "univer_status"],
   "族内全放（名字=族 或 族_ 前缀）；univerx_probe 不是本族；结果排序");
+// 传入未知入参不得改变结果（防止将来又偷偷读宿主门）。
 picked = pickPromotable({ skillName: "univer", names, conditional: new Set() });
 assert.deepEqual(picked, ["univer", "univer_api", "univer_status"],
-  "认不出 conditional（真机 office 就是这样）也必须放：族内让宿主自己判能不能执行");
+  "未知入参被忽略：族内一律放，能不能执行交给宿主自己判");
 picked = pickPromotable({ skillName: "office", names });
 assert.deepEqual(picked, ["office_render"], "换族只出本族");
-ok("族内全放：不靠 conditional 认门，plain 工具也放出");
+ok("族内全放：不靠宿主条件门认门，plain 工具也放出");
 
 // ---- 4) off / 已常驻 不放 ----
 picked = pickPromotable({
@@ -98,13 +100,12 @@ const again = pickPromotable({
 assert.deepEqual(again, [], "第二次加载同一技能：一个都不放");
 ok("off / 常驻：都不放，且幂等");
 
-// ---- 5) 端到端：加载技能 ⇒ 该族 conditional 工具进常驻面（并从 deny 消失） ----
+// ---- 5) 端到端：加载技能 ⇒ 该族按需工具进常驻面（并从 deny 消失） ----
 {
   const defs = { univer: { name: "univer", provider: "pkg-u", description: "Univer。", content: "UNIVER BODY" } };
   const makeRig = (skills) => {
     const host = makeHost({
       names: ["pwsh", "skill", "univer_status", "univer_api", "office_render", "web_search"],
-      conditional: ["univer_status", "univer_api", "office_render"],
     });
     host.rootCtx.get = (name) => {
       if (name === "skills") {
@@ -128,7 +129,7 @@ ok("off / 常驻：都不放，且幂等");
   const rig = makeRig({ takeover: true });
   await rig.gate.attach(rig.host.agent);
   const before = rig.gate.snapshot(rig.host.agent).tiers;
-  assert.equal(before.univer_status, TIER_ONDEMAND, "技能没加载前：conditional 工具在第二层");
+  assert.equal(before.univer_status, TIER_ONDEMAND, "技能没加载前：族内按需工具在第二层");
 
   const loaded = await rig.gate.loadSkill(rig.host.agent, "univer");
   assert.equal(loaded.ok, true, "univer 技能应能加载");
@@ -149,9 +150,10 @@ ok("off / 常驻：都不放，且幂等");
   assert.deepEqual(again.promoted, [], "第二次加载同一个技能：一个都不再放（幂等）");
   ok("端到端：加载技能把该族工具放进常驻面并从 deny 移除");
 
-  // 真机 office 的样子：注册者写的 when 我们认不出来（conditionalNamesOf 为空），族内仍须放行。
+  // alpha.4 已删 when 门：宿主不再有「未激活不可执行」的注册前提，族内名字只是工具面里的普通工具，
+  // 放行不再依赖任何宿主求值结果（真机 office 曾因 when 认不出来被误扣）。
   {
-    const blind = makeHost({ names: ["pwsh", "skill", "office_render", "web_search"], conditional: [] });
+    const blind = makeHost({ names: ["pwsh", "skill", "office_render", "web_search"] });
     blind.rootCtx.get = (name) => {
       if (name === "skills") {
         return {
@@ -171,10 +173,10 @@ ok("off / 常驻：都不放，且幂等");
     await blindGate.attach(blind.agent);
     const blindLoaded = await blindGate.loadSkill(blind.agent, "office");
     assert.equal(blindLoaded.ok, true);
-    assert.deepEqual(blindLoaded.promoted, ["office_render"], "认不出 when 也必须放（真机 office 的坑）");
+    assert.deepEqual(blindLoaded.promoted, ["office_render"], "族内名字照放：宿主不再提供任何求值门");
     assert.deepEqual(blindLoaded.activation.promoted, ["office_render"], "回执同源");
     assert.equal(blindGate.snapshot(blind.agent).tiers.office_render, TIER_RESIDENT);
-    ok("端到端：conditionalNamesOf 认不出 when 时，族内工具仍然放行（0.5.6 回归点）");
+    ok("端到端：族内放行不依赖宿主求值门（0.5.6 回归点，alpha.4 起门已灭失）");
   }
 
   // 关掉开关 ⇒ 完整退回 0.5.3 行为（只发信号，不动工具面）
@@ -193,7 +195,6 @@ ok("off / 常驻：都不放，且幂等");
   const defs = { univer: { name: "univer", provider: "pkg-u", description: "Univer。", content: "UNIVER BODY" } };
   const host = makeHost({
     names: ["pwsh", "skill", "univer_status", "web_search"],
-    conditional: ["univer_status"],
     isolatedEvents: true,
   });
   host.rootCtx.get = (name) => {
@@ -213,8 +214,9 @@ ok("off / 常驻：都不放，且幂等");
   // 第二位才是真正要收信号的（univer / office 的技能激活门）。
   host.rootCtx.on("tools/result", (exec) => { seen.push(exec); });
 
+  // relay 默认关（alpha.4）；本用例测的就是 relay 派发隔离，必须显式开。
   const policy = resolvePolicy(
-    { version: 3, defaults: { capability: TIER_ONDEMAND, section: TIER_RESIDENT, skillpack: TIER_ONDEMAND }, skills: { takeover: true } },
+    { version: 3, defaults: { capability: TIER_ONDEMAND, section: TIER_RESIDENT, skillpack: TIER_ONDEMAND }, skills: { takeover: true, activationRelay: true } },
     { logger: host.logger, dshHome: tmp() },
   );
   const gate = createGate({ ctx: host.rootCtx, logger: host.logger, policy });
@@ -247,8 +249,7 @@ ok("off / 常驻：都不放，且幂等");
   const defs = { "browser-skill": { name: "browser-skill", provider: "pkg-bsk", description: "浏览器。", content: "BSK BODY" } };
   const host = makeHost({
     names: ["pwsh", "skill", "web_search", "bsk_session"],
-    // bsk_session 已在注册表里（插件 ensureSuite 的效果），但带 when = 未激活时不可执行。
-    conditional: ["bsk_session"],
+    // bsk_session 已在注册表里（插件 ensureSuite 的效果）；alpha.4 无 when 门，未激活只体现为被 deny。
     isolatedEvents: true,
   });
   host.rootCtx.get = (name) => {
@@ -280,8 +281,9 @@ ok("off / 常驻：都不放，且幂等");
   const resultSeen = [];
   host.rootCtx.on("tools/result", (exec) => resultSeen.push(exec && exec.name));
 
+  // relay 默认关（alpha.4）；本用例测的就是「relay 让懒加载插件在 post-execute 里点亮注册面」，必须显式开。
   const policy = resolvePolicy(
-    { version: 3, defaults: { capability: TIER_ONDEMAND, section: TIER_RESIDENT, skillpack: TIER_ONDEMAND }, skills: { takeover: true } },
+    { version: 3, defaults: { capability: TIER_ONDEMAND, section: TIER_RESIDENT, skillpack: TIER_ONDEMAND }, skills: { takeover: true, activationRelay: true } },
     { logger: host.logger, dshHome: tmp() },
   );
   const gate = createGate({ ctx: host.rootCtx, logger: host.logger, policy });
@@ -319,7 +321,7 @@ ok("off / 常驻：都不放，且幂等");
 
 // ---- 8) 缓存指纹（0.7.2）：同规模换成员必须重投影 ----
 {
-  const host = makeHost({ names: ["pwsh", "skill", "alpha_one", "beta_two", "web_search"], conditional: [] });
+  const host = makeHost({ names: ["pwsh", "skill", "alpha_one", "beta_two", "web_search"] });
   const policy = resolvePolicy(
     { version: 3, defaults: { capability: TIER_ONDEMAND, section: TIER_RESIDENT, skillpack: TIER_ONDEMAND }, skills: { takeover: true } },
     { logger: host.logger, dshHome: tmp() },
@@ -343,7 +345,7 @@ ok("off / 常驻：都不放，且幂等");
 
 // ---- 9) 空放行诊断（0.7.2）：族前缀与注册面完全不匹配时要给出可执行提示 ----
 {
-  const host = makeHost({ names: ["pwsh", "skill", "alpha_one", "web_search"], conditional: [] });
+  const host = makeHost({ names: ["pwsh", "skill", "alpha_one", "web_search"] });
   host.rootCtx.get = (name) => {
     if (name === "skills") {
       return {
@@ -371,7 +373,7 @@ ok("off / 常驻：都不放，且幂等");
   ok("空放行诊断：族前缀与注册面不匹配时给出可执行提示");
 
   // 反过来：族内有工具、只是已常驻 ⇒ 正常幂等，不该有诊断噪音。
-  const host2 = makeHost({ names: ["pwsh", "skill", "alpha_one", "web_search"], conditional: [] });
+  const host2 = makeHost({ names: ["pwsh", "skill", "alpha_one", "web_search"] });
   host2.rootCtx.get = (name) => {
     if (name === "skills") {
       return {
@@ -466,7 +468,6 @@ ok("off / 常驻：都不放，且幂等");
   };
   const host = makeHost({
     names: ["pwsh", "skill", "web_search", "bsk_session"],
-    conditional: ["bsk_session"],
     isolatedEvents: true,
   });
   host.rootCtx.get = (name) => {
@@ -491,8 +492,9 @@ ok("off / 常驻：都不放，且幂等");
   }, { prepend: true });
   host.rootCtx.on("tools/result", () => {});
 
+  // relay 默认关（alpha.4）；本用例断言 relay.waterfall / relay.emit 的监听者计数，必须显式开。
   const policy = resolvePolicy(
-    { version: 3, defaults: { capability: TIER_ONDEMAND, section: TIER_RESIDENT, skillpack: TIER_ONDEMAND }, skills: { takeover: true } },
+    { version: 3, defaults: { capability: TIER_ONDEMAND, section: TIER_RESIDENT, skillpack: TIER_ONDEMAND }, skills: { takeover: true, activationRelay: true } },
     { logger: host.logger, dshHome: tmp() },
   );
   const gate = createGate({ ctx: host.rootCtx, logger: host.logger, policy });

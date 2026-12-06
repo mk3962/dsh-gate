@@ -303,7 +303,8 @@ const ENABLED = { enabled: true };
     return { host, gate, relays };
   };
 
-  const on = makeRelay({ takeover: true });
+  // relay 默认关（alpha.4）；on 用例测的就是「补发 tools/result」，必须显式开。
+  const on = makeRelay({ takeover: true, activationRelay: true });
   // 两个按真实形状写的监听者（0.5.3 复审 B1）：
   //  1) 宿主 dsh-agent-instructions 的监听者会读 exec.signal.aborted —— 伪 exec 缺 signal 就 TypeError；
   //  2) 第三方激活门排在它后面：前者一抛，后面就收不到（真实 cordis 的 emit 没有 try/catch）。

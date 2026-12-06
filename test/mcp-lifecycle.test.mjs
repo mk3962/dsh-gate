@@ -23,20 +23,30 @@ const logs = () => {
   return { lines, warn: (text) => lines.push(String(text)), info: (text) => lines.push(String(text)) };
 };
 
-/** 假宿主：一个可变的 knownNames 集合 + 可编程的 loader/plugin。 */
+/** 假宿主：一个可变的注册名集合（alpha.4 的 registrations / names 面）+ 可编程的 loader/plugin。 */
 function fakeHost(options) {
   const opts = options || {};
   const known = opts.known || new Set();
   const clearPrefix = (prefix) => { for (const name of [...known]) if (name.startsWith(prefix)) known.delete(name); };
   const disposed = [];
   const mounted = [];
+  // 工具视图只给 alpha.4 的两张面；opts.view 可换掉它们（用来构造契约漂移）。
+  const shapeOf = (scope) => (opts.view
+    ? opts.view(scope, known)
+    : { visible: [...known].map((name) => ({ name })), names: { restrictable: known, known } });
   const host = {
     known,
     disposed,
     mounted,
     ctx: {
       tools: {
-        view: (scope) => (opts.view ? opts.view(scope, known) : { knownNames: known, visible: new Map([...known].map((name) => [name, {}])) }),
+        registrations: {
+          getAll: (scope) => shapeOf(scope).visible,
+          get: (name) => (known.has(name) ? { name } : undefined),
+        },
+        names: (scope) => shapeOf(scope).names,
+        // 根注册表读取（alpha.4 的 tools.getAll）：只有契约漂移时才被 mcp 的兜底路径用到。
+        getAll: (scope) => shapeOf(scope).visible,
       },
       loader: {
         entries: () => (opts.loaderRows ? opts.loaderRows() : []),
@@ -161,18 +171,21 @@ await check("断连：运行中工具归零 → 相位 disconnected，恢复后�
   assert.equal(manager.lifecycle("srv").detail.includes("tools="), true);
 });
 
-await check("Set-like 注册名：有 has + 迭代器但不是原生 Set 也能计数", async () => {
-  const known = new Set();
+await check("Set-like 注册名不再是契约：非原生 Set 一律当漂移，拒绝读并告警一次", async () => {
+  const known = new Set(["mcp__srv__echo"]);
   const setLike = {
     has: (name) => known.has(name),
     [Symbol.iterator]: () => known.values(),
   };
-  const host = fakeHost({ known, view: () => ({ knownNames: setLike, visible: new Map() }) });
+  // alpha.4 保证 names() 给原生 Set；Set-like 就是契约漂移，readToolView 当场抛，
+  // manager 只降级（不虚报工具数、只告警一次），绝不把非 Set 当集合用。
+  const host = fakeHost({ known, view: () => ({ visible: [], names: { restrictable: setLike, known: setLike } }) });
   const log = logs();
   const manager = createMcpManager({ ctx: host.ctx, logger: log });
   const mounted = await manager.mount("srv", stdio("ok"));
-  assert.equal(mounted.toolCount, 1, "Set-like 注册名被认出来");
-  assert.ok(log.lines.every((line) => !line.includes("knownNames")), "不应退化到可见名告警");
+  assert.equal(mounted.toolCount, 0, "读不到注册面时 toolCount 记 0，不猜");
+  const warnings = log.lines.filter((line) => line.includes("registrations/names"));
+  assert.equal(warnings.length, 1, "降级告警只发一次");
 });
 
 await check("相位生命周期：未挂 idle → 挂载失败 failed → 卸载后 idle", async () => {

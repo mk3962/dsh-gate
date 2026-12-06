@@ -136,7 +136,7 @@ const ok = (label) => { passed += 1; console.log("  ok    " + label); };
   assert.equal(beta.shadowed, true, "shadowed 必须原样给 UI（只标注、不隐藏）");
   // 0.3.0 的默认就是接管（takeover=true）：策略文件不存在时 resolvePolicy 补的就是接管配置。
   assert.equal(body.takeover, true, "没有显式 skills 配置时按 0.3.0 默认接管 true");
-  assert.equal(body.activationRelay, true, "activationRelay 默认开（SKILLS_DEFAULTS）");
+  assert.equal(body.activationRelay, false, "activationRelay 默认关（alpha.4 起 SKILLS_DEFAULTS 改为 false）");
   assert.equal(body.activationPromote, true, "activationPromote 默认开（SKILLS_DEFAULTS）");
   assert.deepEqual(body.off, []);
   assert.deepEqual(body.imports, []);
@@ -246,7 +246,7 @@ const ok = (label) => { passed += 1; console.log("  ok    " + label); };
   res = await request(policyRoute, "POST", { version: 3, replace: true, acknowledge: true, enabled: true, defaults: { capability: 2, section: 1, skillpack: 2 }, capabilities: {}, sources: {}, legacy: { unknownOverrides: {} } });
   assert.equal(res.code, 200, JSON.stringify(res.body));
   saved = readJson(file);
-  assert.deepEqual(saved.skills, { takeover: false, activationRelay: true, activationPromote: true, off: ["alpha-skill", "beta-skill"], imports: [{ path: importDir }, { id: "empty", path: emptyDir }] }, "整份替换必须保留接管配置");
+  assert.deepEqual(saved.skills, { takeover: false, activationRelay: false, activationPromote: true, off: ["alpha-skill", "beta-skill"], imports: [{ path: importDir }, { id: "empty", path: emptyDir }] }, "整份替换必须保留接管配置（relay 未提交 → 按 alpha.4 默认关补齐）");
 
   // 2.9 无 BOM、无 CRLF
   const text = fs.readFileSync(file, "utf8");

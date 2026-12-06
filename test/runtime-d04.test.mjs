@@ -26,7 +26,7 @@ import { registerGateTools } from "../lib/proxy.js";
 import { COUNTED_MARK, normalizeToolResult } from "../lib/normalize.js";
 import { mountRepeatGuard, repeatGuardDiagnostics, resetRepeatGuardDiagnostics } from "../lib/guardrail.js";
 import { failBatchTimes } from "./vendor/dsh-tools/pipeline.js";
-import { makeHost, makePtcExecutor } from "./host.mjs";
+import { makeHost, makePtcRoot } from "./host.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "gate-runtime-d04-"));
@@ -39,10 +39,10 @@ const check = async (label, fn) => {
 
 const NAMES = ["read", "write", "pwsh", "ssh_exec", "media_tool", "side_effect_tool", "alpha_tool", "beta_tool"];
 
-/** 最小 rig：宿主 + PTC 执行器（工具表冻结形态）+ 策略（默认按需）+ 闸门工具。 */
+/** 最小 rig：宿主 + PTC 根注册表（工具表冻结形态）+ 策略（默认按需）+ 闸门工具。 */
 const makeRig = (raw = {}, gateOptions = {}) => {
   const host = makeHost({ names: NAMES });
-  host.setExecutor(host.agent, makePtcExecutor());
+  host.setRoot(makePtcRoot());
   const policy = resolvePolicy({
     defaults: { capability: 2, section: 2, skillpack: 2 },
     capabilities: { "native:read": { tier: 1 }, "native:pwsh": { tier: 1 } },
@@ -168,10 +168,9 @@ await check("C33 / P1-8：gate_invoke 端到端转发多模态工具，blocks �
 
 // ── 4. C35 / C46：load 回执逐技能聚合 ────────────────────────────────────────
 await check("C35：一次 gate_load 两个技能 —— receipts 逐条、promoted 聚合去重", async () => {
-  // 与 activation.test.mjs 同形：族内工具是 conditional 的按需工具（默认层 = 第二层）。
+  // 与 activation.test.mjs 同形：族内工具是策略里的按需工具（默认层 = 第二层）。
   const host = makeHost({
     names: ["pwsh", "skill", "univer_status", "univer_api", "office_render", "web_search"],
-    conditional: ["univer_status", "univer_api", "office_render"],
   });
   const defs = {
     univer: { name: "univer", provider: "pkg-u", description: "Univer。", content: "UNIVER BODY" },
@@ -189,7 +188,7 @@ await check("C35：一次 gate_load 两个技能 —— receipts 逐条、promot
     return undefined;
   };
   const policy = resolvePolicy(
-    { version: 3, defaults: { capability: TIER_ONDEMAND, section: 2, skillpack: TIER_ONDEMAND }, skills: { takeover: true } },
+    { version: 3, defaults: { capability: TIER_ONDEMAND, section: 2, skillpack: TIER_ONDEMAND }, skills: { takeover: true, activationRelay: true } },
     { logger: host.logger, dshHome: tmp() },
   );
   const gate = createGate({ ctx: host.rootCtx, logger: host.logger, policy });

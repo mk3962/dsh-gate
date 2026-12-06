@@ -37,12 +37,12 @@ export const CASES = [
   {
     "id": "HF-3",
     "kind": "host-fact",
-    "title": "视图三件套：knownNames 只认原生 Set，visible 从 Map/可迭代形状取键",
+    "title": "视图重建（alpha.4）：registrations.getAll 装可见面，names 的 restrictable/known 只认原生 Set",
     "target": "lib/host-adapter.js",
     "requires": [],
-    "anchor": "    return view.knownNames instanceof Set ? view.knownNames : undefined;",
-    "replacement": "    return view.visibleNames;",
-    "probe": "import assert from \"node:assert/strict\";\nimport { createHostAdapter } from \"./lib/host-adapter.js\";\nconst tools = { view: () => ({ knownNames: new Set([\"a\", \"b\"]), visible: new Map([[\"a\", {}]]) }) };\nconst ctx = { get: (name) => (name === \"tools\" ? tools : undefined), tools };\nconst adapter = createHostAdapter(ctx, {});\nconst known = adapter.knownNames(undefined);\nassert.ok(known instanceof Set, \"knownNames 必须是原生 Set\");\nassert.deepEqual([...known].sort(), [\"a\", \"b\"]);\nassert.deepEqual([...adapter.visibleNames(undefined)], [\"a\"]);\nconst blind = createHostAdapter({ get: () => undefined }, {});\nassert.throws(() => blind.knownNames(undefined), /tools\\.view/, \"票 05：缺 tools.view 必须显式失败\");\nassert.throws(() => blind.visibleNames(undefined), /tools\\.view/);\nconsole.log(\"PROBE OK HF-3\");"
+    "anchor": "  if (restrictable instanceof Set !== true || known instanceof Set !== true) {",
+    "replacement": "  if (false) {",
+    "probe": "import assert from \"node:assert/strict\";\nimport { createHostAdapter } from \"./lib/host-adapter.js\";\nconst defA = { name: \"a\" };\nconst good = {\n  registrations: { get: (name) => (name === \"a\" ? defA : undefined), getAll: () => [defA] },\n  names: () => ({ restrictable: new Set([\"a\", \"b\"]), known: new Set([\"a\", \"b\"]) }),\n};\nconst ctx = { get: (name) => (name === \"tools\" ? good : undefined), tools: good };\nconst adapter = createHostAdapter(ctx, {});\nconst known = adapter.knownNames(undefined);\nassert.ok(known instanceof Set, \"knownNames 必须是原生 Set\");\nassert.deepEqual([...known].sort(), [\"a\", \"b\"]);\nassert.deepEqual([...adapter.visibleNames(undefined)], [\"a\"]);\nassert.equal(adapter.toolDefinition(undefined, \"a\"), defA, \"registrations.get 命中即原样返回定义\");\nassert.equal(adapter.toolDefinition(undefined, \"zz\"), undefined, \"未注册读不到返回 undefined，不抛\");\nconst drifted = { registrations: good.registrations, names: () => ({ restrictable: [\"a\"], known: [\"a\"] }) };\nconst driftAdapter = createHostAdapter({ get: () => drifted, tools: drifted }, {});\nassert.throws(() => driftAdapter.knownNames(undefined), /restrictable\\/known 不是 Set/, \"契约漂移（数组冒充 Set）必须当场抛，不能退化成空集合\");\nconst blind = createHostAdapter({ get: () => undefined }, {});\nassert.throws(() => blind.knownNames(undefined), /tools\\.registrations/, \"票 05：缺 registrations 读法必须显式失败\");\nassert.throws(() => blind.visibleNames(undefined), /tools\\.registrations/);\nconsole.log(\"PROBE OK HF-3\");"
   },
   {
     "id": "HF-4",

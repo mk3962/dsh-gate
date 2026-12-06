@@ -17,7 +17,7 @@ import path from "node:path";
 import { register } from "node:module";
 import { createGate } from "../lib/gate.js";
 import { resolvePolicy } from "../lib/policy.js";
-import { makeHost, makeNativeExecutor, makePtcExecutor } from "./host.mjs";
+import { makeHost, makeNativeRoot, makePtcRoot } from "./host.mjs";
 
 // 静态 import 已经解析完毕，这里注册的钩子只影响后续动态 import —— proxy.js 正是动态导入的。
 register("./stub-resolver.mjs", import.meta.url);
@@ -31,9 +31,9 @@ const check = async (label, fn) => {
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "gate-proxy-args-"));
 /** 一个能真正转发的最小 rig：宿主 + 策略（第二层按需，ssh_exec 被藏）+ 闸门。 */
-const makeRig = (executor = makePtcExecutor()) => {
+const makeRig = (root = makePtcRoot()) => {
   const host = makeHost();
-  host.setExecutor(host.agent, executor);
+  host.setRoot(root);
   const policy = resolvePolicy({
     defaults: { capability: 2, section: 2, skillpack: 2 },
     capabilities: { "native:read": { tier: 1 }, "native:pwsh": { tier: 1 } },
@@ -64,8 +64,8 @@ await check("resolveTargetName：非字符串取 String() 再 trim（与旧实�
 
 // ── 2. 工具面与参数 schema：只注册 4 个闸门工具，gate_call 彻底消失 ──────────
 await check("工具面：gate_call 已移除，native 与 PTC 下仅注册 4 个闸门工具", () => {
-  for (const executor of [makePtcExecutor(), makeNativeExecutor()]) {
-    const { host } = makeRig(executor);
+  for (const root of [makePtcRoot(), makeNativeRoot()]) {
+    const { host } = makeRig(root);
     assert.equal(host.tool("gate_call"), undefined, "gate_call 不得再注册");
     assert.equal(host.registry.has("gate_call"), false, "registry 不得包含 gate_call");
     const gateNames = [...host.registry.keys()].filter((n) => n.startsWith("gate_")).sort();
@@ -111,7 +111,7 @@ await check("gate_invoke 传主键 tool：免 gate_load 直接转发成功", asy
   await gate.release(agent);
 });
 await check("gate_invoke 在 native 模式下无条件常驻且免 gate_load 直接转发成功", async () => {
-  const { host, gate, agent } = makeRig(makeNativeExecutor());
+  const { host, gate, agent } = makeRig(makeNativeRoot());
   await gate.attach(agent);
   assert.equal(host.visibleOf(agent).has("gate_invoke"), true, "native 下 gate_invoke 必须常驻可见");
   assert.equal(host.visibleOf(agent).has("gate_call"), false, "native 下不得出现 gate_call");

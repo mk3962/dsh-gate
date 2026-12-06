@@ -1,9 +1,11 @@
 /**
  * 测试宿主 seam（票 01 · S1 宿主契约）—— 仓内唯一的假宿主，三份旧测试 + 新契约夹具共用。
  *
- * 只模拟宿主 tools 服务的对外语义，不模拟 gate 的任何内部字段：
- *  - view(scope)：visible / registrations / restrictableNames / knownNames 四件套。
- *      scope 省略 = 全局视图（不受任何 agent 限制影响）。
+ * 只模拟宿主 tools 服务的对外语义（基线：DSH 0.2.3-alpha.4），不模拟 gate 的任何内部字段：
+ *  - visible(scope)：Map<name, ToolDefinition>，受 restriction 影响；scope 省略 = 全局层。
+ *  - names(scope)：{ restrictable, known }，即旧 view 的 restrictableNames / knownNames。
+ *  - registrations.get(name, scope) / registrations.getAll(scope)：单条定义 / 可见定义数组。
+ *  - getAll(scope)：**选定的根注册表**条目 —— alpha.4 执行器判据的唯一来源（见下）。
  *  - restrict({deny} | {allow})：真实契约的完整投影（票 01 收口 FG-2，见下）。
  *  - register / execute：注册工具、按名字执行。
  *  - emit（广播）/ emitIsolated（逐个派发）：两种派发时序（FG-1）。
@@ -13,7 +15,7 @@
  * 六条宿主事实（契约测试逐条断言，见 test/seams/s1-host-contract.test.mjs）：
  *  1) 双派发语义：广播遇抛错即中断并上抛；隔离派发逐监听者收集错误。
  *  2) 限制完整契约：两种目标形状、同形幂等短路、句柄身份、受保护名抛错。
- *  3) 视图三件套与注册面：visible / registrations / restrictableNames / knownNames + 注册动作进账。
+ *  3) 工具面与注册面：visible / names / registrations / 根注册表 + 注册动作进账。
  *  4) 会话表面：追加式消息列表、表面查询、事件定位（尾块自愈的可观测面）。
  *  5) 撤销器生命周期：hook / tool / effect / inject / preset / timer / connection / scope 全登记。
  *  6) 消息构造两态：由 test/stub-resolver.mjs 的 DSH_GATE_STUB_LLM 开关驱动（本文件只提供宿主侧入口）。
@@ -24,7 +26,7 @@
  *  - deliveries：逐监听者投递结果（index / status / error）。
  *  - lifecycle：撤销器登记与执行（kind / surface / status），注册面也落在这里。
  *
- * 用法（完全向后兼容 0.5.7 的既有调用）：
+ * 用法：
  *   const host = makeHost();                       // 默认工具面 + 一个 agent
  *   const host = makeHost({ preset: ["pwsh"] });    // agent preset 平面（全局视图看不到）
  *   const host = makeHost({ names: ["read"] });     // 自定义工具面
@@ -32,11 +34,20 @@
  *   const host = makeHost({ protected: ["gate_status"] }); // 受保护工具名（摘除即抛）
  *   const host = makeHost({ session: true });       // 自动给 agent 挂会话表面
  *   const child = host.addAgent({ id: "c", origin: "subagent", names: [...], own: [...] });
- *   host.setExecutor(agent, makePtcExecutor());   // 选中 PTC / native 执行器（工单 07）
- *   const host = makeHost({ conditional: ["univer_status"] }); // 带 when 的 conditional 注册（0.5.4）
+ *   host.setRoot(makePtcRoot());                  // 装 PTC 根（getAll 只回 run_code 一条）
+ *   host.setRoot(makeNativeRoot());               // 改装 native 根（getAll 回该 scope 的注册项）
  *
- * view(scope) 还带 registrations（name → {definition, when}）：真实宿主把 when 留在注册面上，
- * restriction 只影响 visible —— 技能激活放行（gate.js conditionalNamesOf）读的就是这一份。
+ * 与 alpha.4 的读法映射（旧夹具 → 新面，改测试时按这张表替换）：
+ *  - 旧 view(scope).visible           → visible(scope) / registrations.getAll(scope)
+ *  - 旧 view(scope).registrations     → registrations.get(name, scope)
+ *  - 旧 view(scope).restrictableNames → names(scope).restrictable
+ *  - 旧 view(scope).knownNames        → names(scope).known
+ *  - 旧 selectExecutor(agent) + Ptc/Native/OpaqueExecutor（describe().schemas）
+ *                                     → 装根：setRoot(makePtcRoot() / makeNativeRoot() / makeEmptyRoot())
+ *  - 旧 registrations[name].when      → **机制已灭失**（conditional 注册整体删除），本桩不再模拟
+ *
+ * alpha.4 删掉了执行器对象：根注册表条目数就是判据 —— 一条 run_code = PTC，多条 = native，
+ * 空 = unknown（empty-root），未装根 = unknown（no-root，getAll 抛 ToolRegistryUnavailableError）。
  */
 
 import { createHash } from "node:crypto";
@@ -44,23 +55,20 @@ import { createHash } from "node:crypto";
 /** PTC 传输：只进 visible，不进 restrictableNames（所以闸门把它算成自有层）。 */
 export const TRANSPORT = "run_code";
 
+/** PTC 根注册表的唯一条目（真实 dist 同样只有 run_code 一条）。 */
+const PTC_ENTRY = { name: TRANSPORT, description: "ptc transport" };
+
 /**
- * 执行器替身（工单 07 的 PTC 判据）。
- * 类名与真实 dist 一致：闸门先看 constructor.name。describe() 只投影 run_code 的是 PTC；
- * 投影多条声明的是 native；什么都没给的是「认不出来」→ 闸门必须 fail-open。
+ * 根注册表替身（alpha.4 的 tools.getAll(scope) 来源，工单 07 的 PTC 判据）。
+ *
+ * 真实宿主按 agent 选根：PTC 根只含 run_code，native 根是普通注册表，没有可用根就抛
+ * ToolRegistryUnavailableError。本桩用「装了哪种根」表达同一件事；判据仍旧是条目数与名字，
+ * 不再有执行器对象可问（selectExecutor / describe().schemas 在 alpha.4 均已删除）。
  */
-class PtcExecutor {
-  describe() { return { schemas: [{ name: TRANSPORT }] }; }
-}
-class NativeToolExecutor {
-  describe() { return { schemas: [{ name: "read" }, { name: "pwsh" }] }; }
-}
-class OpaqueExecutor {
-  describe() { return { schemas: [] }; }
-}
-export const makePtcExecutor = () => new PtcExecutor();
-export const makeNativeExecutor = () => new NativeToolExecutor();
-export const makeOpaqueExecutor = () => new OpaqueExecutor();
+export function makePtcRoot() { return { kind: "ptc" }; }
+export function makeNativeRoot() { return { kind: "native" }; }
+/** 空根：装上了但没有任何条目 —— 判据必须落到 unknown(empty-root)，不许猜成 native。 */
+export function makeEmptyRoot() { return { kind: "empty" }; }
 
 export const DEFAULT_TOOL_NAMES = [
   "pwsh", "read", "write", "edit", "grep", "glob", "web_search", "web_fetch", "ws_mcp_call", "skill",
@@ -178,19 +186,18 @@ export function textOfMessage(message) {
 
 export function makeHost(options) {
   const opts = options || {};
+  // alpha.4 删了 conditional 注册与 selectExecutor：静默忽略会写出「以为在测 when 门」的假绿测试，
+  // 所以旧入参一律当场报错，指向替代写法。
+  for (const legacy of ["conditional", "executor", "executorClass", "setExecutor"]) {
+    if (legacy in opts) {
+      throw new Error("makeHost({ " + legacy + " }) 已随 alpha.4 灭失：改用 root: makePtcRoot() / makeNativeRoot() / makeEmptyRoot()，或 host.setRoot(...)");
+    }
+  }
   const presetNames = new Set(opts.preset || []);
   const registry = new Map();
   for (const name of opts.names || DEFAULT_TOOL_NAMES) registry.set(name, definitionOf(name));
-  // conditional 注册：真实宿主 registration.when 是 step admission 的谓词（dsh-tools resolve()）。
-  // 测试里固定 true —— 闸门只看「有没有 when」，不看它此刻求值成什么。
-  const conditional = new Set(opts.conditional || []);
-  const whenOf = (name) => (conditional.has(name) ? () => true : undefined);
-  /** 与真实 view() 同形：registrations 覆盖 visible 的每个名字（when 可 undefined）。 */
-  const registrationsOf = (visible) => {
-    const out = new Map();
-    for (const [name, definition] of visible) out.set(name, { definition, when: whenOf(name) });
-    return out;
-  };
+  /** 选定的根注册表；undefined = 未装根（alpha.4 的 getAll 会抛 ToolRegistryUnavailableError）。 */
+  let installedRoot = opts.root;
 
   const logs = [];
   const logger = {
@@ -292,6 +299,13 @@ export function makeHost(options) {
     .map((entry) => entry.set);
   const protectedNames = new Set(opts.protected || []);
 
+  /** alpha.4：run_code 是 PTC 传输，deny / allow 点名它一律直接抛（不静默忽略，也不许假装生效）。 */
+  const refuseTransport = () => {
+    const error = new Error('tools.restrict() refuses to restrict the PTC transport "' + TRANSPORT + '"');
+    error.code = "RUN_CODE_NOT_RESTRICTABLE";
+    return error;
+  };
+
   const normalizeTarget = (agent, filter) => {
     if (filter === null || typeof filter !== "object") {
       throw new Error("tools.restrict() requires a target object ({deny} or {allow})");
@@ -307,6 +321,7 @@ export function makeHost(options) {
       if (typeof name !== "string" || name.length === 0) throw new Error("tools.restrict() names must be non-empty strings");
     }
     const names = sortedUnique(list);
+    if (names.includes(TRANSPORT)) throw refuseTransport();
     const own = ownOf(agent);
     if (shape === TARGET_DENY) {
       // 与真实宿主同：点自己的层或压根没注册的名字直接抛（静默忽略会让限制看着生效其实没生效）。
@@ -437,26 +452,26 @@ export function makeHost(options) {
     return allows.every((entry) => entry.set.has(name));
   };
 
-  /** 全局视图（无 scope）：agent preset 平面看不到，也不受任何 agent 的限制影响。 */
-  const globalView = () => {
+  /** 自有层定义（稳定身份：registrations.get 与 visible 必须指向同一个对象）。 */
+  const ownDefinitions = new Map();
+  const ownDefinitionOf = (name) => {
+    if (!ownDefinitions.has(name)) ownDefinitions.set(name, { name, description: "own layer" });
+    return ownDefinitions.get(name);
+  };
+
+  /** 全局层（无 scope）：agent preset 平面看不到，也不受任何 agent 的限制影响。 */
+  const globalVisible = () => {
     const visible = new Map();
     for (const [name, definition] of registry) {
       if (presetNames.has(name)) continue;
       visible.set(name, definition);
     }
-    visible.set(TRANSPORT, { name: TRANSPORT, description: "ptc transport" });
-    // 真实宿主：run_code 只进 visible，不进 restrictableNames / knownNames（所以闸门把它算自有层）。
-    const restrictable = new Set([...visible.keys()].filter((name) => name !== TRANSPORT));
-    return {
-      visible,
-      registrations: registrationsOf(visible),
-      restrictableNames: restrictable,
-      knownNames: new Set(restrictable),
-    };
+    visible.set(TRANSPORT, PTC_ENTRY);
+    return visible;
   };
 
-  /** agent 视图：registry（含 preset 平面）∪ 自有层，减去该 agent 身上生效的限制（deny / allow）。 */
-  const agentView = (agent) => {
+  /** agent 层：registry（含 preset 平面）∪ 自有层，减去该 agent 身上生效的限制（deny / allow）。 */
+  const agentVisible = (agent) => {
     const visible = new Map();
     for (const name of namesOf(agent)) {
       if (!passesRestriction(agent, name)) continue;
@@ -464,18 +479,56 @@ export function makeHost(options) {
     }
     for (const name of ownOf(agent)) {
       if (visible.has(name) || !passesRestriction(agent, name)) continue;
-      visible.set(name, { name, description: "own layer" });
+      visible.set(name, ownDefinitionOf(name));
     }
-    const restrictable = new Set(namesOf(agent).filter((name) => !ownOf(agent).has(name)));
-    // knownNames = **注册面**（真实宿主口径）：别人的 restrict({allow}) 只收窄 visible，
-    // 不会把它改小。测试要复现这一点时给 agent 传 registered（默认仍等于本 agent 的工具面）。
-    const registered = Array.isArray(agent.registered) ? agent.registered : namesOf(agent);
-    return {
-      visible,
-      registrations: registrationsOf(visible),
-      restrictableNames: restrictable,
-      knownNames: new Set([...registered, ...ownOf(agent)].filter((name) => name !== TRANSPORT)),
-    };
+    return visible;
+  };
+
+  const visibleOfScope = (scope) => (scope === undefined ? globalVisible() : agentVisible(scope));
+
+  /**
+   * names(scope)：restrictable = 继承层可被 restrict 的名字；known = 注册面（restriction 不动它）。
+   * alpha.4 口径：known = restrictable ∪ 本层自有名字，所以 run_code 在 known 里而不在 restrictable
+   * 里 —— 闸门按 known − restrictable 认自有层，run_code 正落在差集（宿主拒绝 restrict 它）。
+   * 别人的 restrict({allow}) 只收窄 visible，不会把 known 改小；测试要复现这一点时给 agent 传 registered。
+   */
+  const namesOfScope = (scope) => {
+    const restrictable = scope === undefined
+      ? new Set([...globalVisible().keys()].filter((name) => name !== TRANSPORT))
+      : new Set(namesOf(scope).filter((name) => !ownOf(scope).has(name)));
+    const registered = scope === undefined || !Array.isArray(scope.registered)
+      ? (scope === undefined ? [...globalVisible().keys()] : namesOf(scope))
+      : scope.registered;
+    return { restrictable, known: new Set([...registered, ...ownOf(scope)]) };
+  };
+
+  /** registrations.get(name, scope)：注册面单条定义（restriction 不影响它；读不到返回 undefined）。 */
+  const registeredDefinition = (name, scope) => {
+    if (scope === undefined) {
+      if (presetNames.has(name)) return undefined;
+      return registry.get(name) || (name === TRANSPORT ? PTC_ENTRY : undefined);
+    }
+    if (!namesOf(scope).includes(name)) return undefined;
+    return registry.get(name) || ownDefinitionOf(name);
+  };
+
+  /** registrations.getAll(scope)：受 restriction 过滤后的可见定义数组（= 旧 view.visible）。 */
+  const visibleDefinitions = (scope) => [...visibleOfScope(scope).values()];
+
+  /** 与真实 dist 同形状：无可用根时抛 ToolRegistryUnavailableError（code 一并给，调用方可分支）。 */
+  const registryUnavailable = () => {
+    const error = new Error("dsh-tools: no tool registry available for this scope");
+    error.name = "ToolRegistryUnavailableError";
+    error.code = "TOOL_REGISTRY_UNAVAILABLE";
+    return error;
+  };
+
+  /** 根注册表：alpha.4 的 getAll(scope) 只回答「这个 agent 的执行根里有什么」。 */
+  const rootEntries = (scope) => {
+    if (installedRoot === undefined) throw registryUnavailable();
+    if (installedRoot.kind === "ptc") return [PTC_ENTRY];
+    if (installedRoot.kind === "native") return visibleDefinitions(scope);
+    return [];
   };
 
   const record = (kind, agent, names) => {
@@ -488,17 +541,25 @@ export function makeHost(options) {
     return row;
   };
 
-  // 选中执行器（宿主 tools.selectExecutor(agent)）：不设置 = 闸门判不出来，必须 fail-open。
-  const executors = new Map();
-
+  /**
+   * 宿主 tools 服务的 alpha.4 投影：只给插件真正读得到的四张面（visible / names /
+   * registrations / 根 getAll）。没有 view、没有 selectExecutor —— 执行器由根条目推断。
+   */
   const tools = {
-    view(scope) {
-      return scope === undefined ? globalView() : agentView(scope);
+    visible(scope) {
+      return visibleOfScope(scope);
     },
-    selectExecutor(scope) {
-      return executors.get(scope);
+    names(scope) {
+      return namesOfScope(scope);
     },
-    restrict(filter) {
+    registrations: {
+      get: (name, scope) => registeredDefinition(name, scope),
+      getAll: (scope) => visibleDefinitions(scope),
+    },
+    getAll(scope) {
+      return rootEntries(scope);
+    },
+    restrict() {
       // 真实宿主：restrict 必须有 agent scope，根 ctx 上调会直接抛错。
       throw new Error("tools.restrict() requires an agent-scoped ctx");
     },
@@ -508,8 +569,7 @@ export function makeHost(options) {
       return dispose;
     },
     async execute(input) {
-      const view = input && input.agent !== undefined ? agentView(input.agent) : globalView();
-      const definition = view.visible.get(input.name);
+      const definition = visibleOfScope(input && input.agent).get(input.name);
       if (definition === undefined) throw new Error("UNKNOWN_TOOL: " + input.name);
       return definition.execute(input.arguments, input);
     },
@@ -600,8 +660,16 @@ export function makeHost(options) {
     const spec = config || {};
     const agent = { id: spec.id || "agent-1", names: spec.names, own: spec.own || [], registered: spec.registered };
     if (spec.origin !== undefined) agent.session = { header: { origin: spec.origin } };
+    // agent 作用域：scope 省略即本 agent（真实宿主也是这个默认），显式传 scope 照样生效。
+    const scopeOf = (scope) => (scope === undefined ? agent : scope);
     const scopedTools = {
-      view: () => agentView(agent),
+      visible: (scope) => visibleOfScope(scopeOf(scope)),
+      names: (scope) => namesOfScope(scopeOf(scope)),
+      registrations: {
+        get: (name, scope) => registeredDefinition(name, scopeOf(scope)),
+        getAll: (scope) => visibleDefinitions(scopeOf(scope)),
+      },
+      getAll: (scope) => rootEntries(scopeOf(scope)),
       restrict: (filter) => applyRestriction(agent, filter),
       execute: (input) => tools.execute({ ...input, agent }),
     };
@@ -778,10 +846,11 @@ export function makeHost(options) {
       if (!registry.has(name)) registry.set(name, definition || definitionOf(name));
       return trackDisposer("preset", () => { presetNames.delete(name); }, { surface: "preset", name });
     },
-    setExecutor(agent, executor) {
-      if (executor === undefined) executors.delete(agent);
-      else executors.set(agent, executor);
-      return () => { executors.delete(agent); };
+    /** 装 / 换根注册表（alpha.4 执行器判据的唯一开关）；undefined = 卸载，随后 getAll 抛错。 */
+    setRoot(next) {
+      const previous = installedRoot;
+      installedRoot = next;
+      return () => { installedRoot = previous; };
     },
     restrictions() {
       const out = [];
@@ -790,7 +859,7 @@ export function makeHost(options) {
     },
     restrictionsFor: (agent) => setsOf(agent).slice(),
     restrictCalls: (agent) => calls.filter((row) => row.agent === agent),
-    visibleOf: (agent) => (agent === undefined ? globalView() : agentView(agent)).visible,
+    visibleOf: (agent) => visibleOfScope(agent),
     namesOf,
     hasTool: (name) => registry.has(name),
     tool: (name) => registry.get(name),

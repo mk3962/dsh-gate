@@ -22,7 +22,7 @@ import { mountSectionGate } from "../lib/sections.js";
 import { mountTailGate } from "../lib/prestep.js";
 import { isLoadedMessage, isTailMessage, messageTextOf } from "../lib/tail.js";
 import { registerGateTools } from "../lib/proxy.js";
-import { makeHost, makePtcExecutor, makeNativeExecutor, makeOpaqueExecutor } from "./host.mjs";
+import { makeHost, makePtcRoot, makeNativeRoot, makeEmptyRoot } from "./host.mjs";
 import { failBatchTimes } from "./vendor/dsh-tools/pipeline.js";
 
 let seq = 0;
@@ -42,7 +42,7 @@ const policyFor = (freeze, extra) => {
   return resolvePolicy(raw, { dshHome: tmp() });
 };
 
-/** 一个完整 rig：宿主 + 策略 + 闸门（执行器可选）。 */
+/** 一个完整 rig：宿主 + 策略 + 闸门（根注册表可选，默认不装根 ⇒ 判据 unknown）。 */
 const makeRig = (options) => {
   const opts = options || {};
   // Every rig carries a session surface: the coordinator decides coverage from it, so a rig
@@ -51,7 +51,7 @@ const makeRig = (options) => {
   let host;
   if (opts.names !== undefined) host = makeHost({ id: "tail-" + (++seq), names: opts.names, session: true });
   else host = makeHost({ id: "tail-" + (++seq), session: true });
-  if (opts.executor !== undefined) host.setExecutor(host.agent, opts.executor);
+  if (opts.root !== undefined) host.setRoot(opts.root);
   const policy = policyFor(opts.freeze, opts.policy);
   const gate = createGate({ ctx: host.rootCtx, logger: host.logger, policy });
   return { host, gate, policy, agent: host.agent };
@@ -59,45 +59,31 @@ const makeRig = (options) => {
 
 const userMessage = (id, text) => ({ id, role: "user", content: [{ type: "text", text }] });
 const denySnapshot = (host, agent) => JSON.stringify(host.restrictionsFor(agent).map((set) => [...set].sort()).sort());
-/** 类名认不出来、describe 只给 run_code 的执行器（走语义判据那条分支）。 */
-const schemasOnlyPtc = () => new (class CustomExecutor {
-  describe() { return { schemas: [{ name: "run_code" }] }; }
-})();
-
-// ── 1. PTC 判据（工单 07 的硬前提） ──────────────────────────────────────────
-await check("PTC 判据：constructor.name 命中 PtcExecutor ⇒ ptc 且冻结", async () => {
-  const { gate, agent } = makeRig({ executor: makePtcExecutor() });
+// ── 1. 执行器判据（工单 07 的硬前提；alpha.4 只认根注册表条目） ─────────────
+await check("执行器判据：根注册表只有 run_code 一条 ⇒ ptc 且冻结", async () => {
+  const { gate, agent } = makeRig({ root: makePtcRoot() });
   await gate.attach(agent);
   const state = gate.snapshot(agent);
-  assert.deepEqual(state.executor, { kind: "ptc", reason: "constructor" });
+  assert.deepEqual(state.executor, { kind: "ptc", reason: "root-entries" });
   assert.equal(state.frozen, true);
   await gate.release(agent);
 });
 
-await check("PTC 判据：类名不认识时看 describe().schemas，只有 run_code ⇒ ptc", async () => {
-  const { gate, agent } = makeRig({ executor: schemasOnlyPtc() });
+await check("执行器判据：根注册表多于一条 ⇒ native，不冻结（保持 0.1.8 行为）", async () => {
+  const { gate, agent } = makeRig({ root: makeNativeRoot() });
   await gate.attach(agent);
-  assert.deepEqual(gate.snapshot(agent).executor, { kind: "ptc", reason: "schemas" });
-  assert.equal(gate.snapshot(agent).frozen, true);
-  await gate.release(agent);
-});
-
-await check("PTC 判据：NativeToolExecutor ⇒ native，不冻结（保持 0.1.8 行为）", async () => {
-  const { gate, agent } = makeRig({ executor: makeNativeExecutor() });
-  await gate.attach(agent);
-  assert.deepEqual(gate.snapshot(agent).executor, { kind: "native", reason: "constructor" });
+  assert.deepEqual(gate.snapshot(agent).executor, { kind: "native", reason: "root-entries" });
   assert.equal(gate.snapshot(agent).frozen, false);
   await gate.release(agent);
 });
 
-await check("PTC 判据：拿不到执行器 / 认不出来 ⇒ fail-open，不冻结也不追加声明", async () => {
-  for (const executor of [undefined, makeOpaqueExecutor()]) {
-    const { gate, host, agent } = makeRig({ executor });
+await check("执行器判据：没装根 / 装了空根 ⇒ unknown，fail-open（不冻结、不追加声明）", async () => {
+  for (const [root, reason] of [[undefined, "no-root"], [makeEmptyRoot(), "empty-root"]]) {
+    const { gate, host, agent } = makeRig({ root });
     await gate.attach(agent);
     const state = gate.snapshot(agent);
-    assert.equal(state.executor.kind, "unknown", JSON.stringify(state.executor));
+    assert.deepEqual(state.executor, { kind: "unknown", reason }, reason);
     assert.equal(state.frozen, false);
-    assert.ok(["no-executor", "unrecognized-executor"].includes(state.executor.reason), state.executor.reason);
     // fail-open 的意思就是回到 0.1.8：加载会把工具放回工具表。
     await gate.load(agent, ["univer_doc"]);
     assert.equal(host.visibleOf(agent).has("univer_doc"), true, "判不出来时必须保持旧行为");
@@ -108,7 +94,7 @@ await check("PTC 判据：拿不到执行器 / 认不出来 ⇒ fail-open，不�
 
 // ── 2. 冻结：加载不再改工具表 / 目录 / 拒绝集 ───────────────────────────────
 await check("冻结：gate_load 后工具仍不在工具表里，但仍可 gate_invoke", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   registerGateTools({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
@@ -123,7 +109,7 @@ await check("冻结：gate_load 后工具仍不在工具表里，但仍可 gate_
 });
 
 await check("关闭就是关闭：off 的工具 gate_load 不收、gate_invoke 不转发（gate_call 已移除）", async () => {
-  const rig = makeRig({ executor: makePtcExecutor(), policy: { capabilities: { "plugin:dsh-univer-office": { tier: 0 } } } });
+  const rig = makeRig({ root: makePtcRoot(), policy: { capabilities: { "plugin:dsh-univer-office": { tier: 0 } } } });
   const { gate, host, agent } = rig;
   registerGateTools({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
@@ -146,7 +132,7 @@ await check("关闭就是关闭：off 的工具 gate_load 不收、gate_invoke �
 });
 
 await check("冻结：加载前后 gate-catalog 与 deny 集逐字节不变", async () => {
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent } = makeRig({ root: makePtcRoot() });
   await gate.attach(agent);
   const catalogBefore = gate.catalogFor(agent);
   const denyBefore = denySnapshot(host, agent);
@@ -159,7 +145,7 @@ await check("冻结：加载前后 gate-catalog 与 deny 集逐字节不变", as
 });
 
 await check("冻结：第二次 gate_load 只让尾部声明变长，工具表与目录不动", async () => {
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent } = makeRig({ root: makePtcRoot() });
   await gate.attach(agent);
   const catalogBefore = gate.catalogFor(agent);
   await gate.load(agent, ["univer_doc"]);
@@ -181,7 +167,7 @@ await check("冻结：第二次 gate_load 只让尾部声明变长，工具表�
 //   · gate_load 的工具结果**不再**携带签名 —— 它是「拿到了什么」的回执，不是声明通道；
 //   · 活跃上下文仍然覆盖全部已声明名字时，<gate-tail> 零注入；折叠之后才补一条。
 await check("声明投递：gate_load 结果只给结构化数据，声明块由 pre-step 合并成一条 user 消息", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent, policy } = rig;
   host.registry.set("tail_sig", {
     name: "tail_sig",
@@ -222,7 +208,7 @@ await check("声明投递：gate_load 结果只给结构化数据，声明块由
 });
 
 await check("声明投递：同一份清单重复 pre-step 不再追加（合并块只投递一次）", async () => {
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent } = makeRig({ root: makePtcRoot() });
   const policy = policyFor();
   mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
@@ -236,7 +222,7 @@ await check("声明投递：同一份清单重复 pre-step 不再追加（合并
 });
 
 await check("声明投递：清单变化后只追加新增的一条，旧块留在原处且历史顺序不变", async () => {
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent } = makeRig({ root: makePtcRoot() });
   const policy = policyFor();
   mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
@@ -256,7 +242,7 @@ await check("声明投递：清单变化后只追加新增的一条，旧块留�
 });
 
 await check("声明投递：活跃上下文已覆盖时 <gate-tail> 零注入，折叠后自愈", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent, policy } = rig;
   mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
@@ -283,7 +269,7 @@ await check("声明投递：活跃上下文已覆盖时 <gate-tail> 零注入，
 });
 
 await check("声明投递：用户新消息排在声明块之后，同一份声明不会随位置重发", async () => {
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent } = makeRig({ root: makePtcRoot() });
   const policy = policyFor();
   mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
@@ -306,7 +292,7 @@ await check("声明投递：用户新消息排在声明块之后，同一份声�
  * 一条 40 多步的会话累积成 57 条 / 约 1 万 token（session.v4.jsonl.zstd 实测）。
  */
 await check("声明投递：本轮 claimed 为空时不重复追加（历史不累积）", async () => {
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent } = makeRig({ root: makePtcRoot() });
   mountTailGate({ ctx: host.rootCtx, gate, policy: policyFor() });
   await gate.attach(agent);
   await gate.load(agent, ["univer_doc"]);
@@ -325,7 +311,7 @@ await check("声明投递：本轮 claimed 为空时不重复追加（历史不�
 });
 
 await check("声明投递：continuation 步（本轮 claimed 为空）照样补发本次新增", async () => {
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, agent } = makeRig({ root: makePtcRoot() });
   mountTailGate({ ctx: host.rootCtx, gate, policy: policyFor() });
   await gate.attach(agent);
   await gate.load(agent, ["univer_doc"]);
@@ -347,7 +333,7 @@ await check("声明投递：continuation 步（本轮 claimed 为空）照样补
 
 await check("表面自愈：插件重启（加载态是新的）时按会话表面补齐，不漏也不重复", async () => {
   // 新 rig = 新插件实例（加载态里没有这个 agent 的记录），但会话表面里已经有一条完整声明。
-  const first = makeRig({ executor: makePtcExecutor() });
+  const first = makeRig({ root: makePtcRoot() });
   mountTailGate({ ctx: first.host.rootCtx, gate: first.gate, policy: policyFor() });
   await first.gate.attach(first.agent);
   await first.gate.load(first.agent, ["univer_doc"]);
@@ -359,7 +345,7 @@ await check("表面自愈：插件重启（加载态是新的）时按会话表�
   });
 
   // 新实例第一次 pre-step：pending 非空（它的加载态是空白的）⇒ 必须补一条声明。
-  const second = makeRig({ executor: makePtcExecutor() });
+  const second = makeRig({ root: makePtcRoot() });
   mountTailGate({ ctx: second.host.rootCtx, gate: second.gate, policy: policyFor() });
   second.agent.session = first.agent.session;
   await second.gate.attach(second.agent);
@@ -376,8 +362,8 @@ await check("表面自愈：插件重启（加载态是新的）时按会话表�
 });
 
 await check("同输入字节一致：两次渲染 / 两个独立 rig / 不同加载顺序都逐字节相同", async () => {
-  const a = makeRig({ executor: makePtcExecutor() });
-  const b = makeRig({ executor: makePtcExecutor() });
+  const a = makeRig({ root: makePtcRoot() });
+  const b = makeRig({ root: makePtcRoot() });
   for (const rig of [a, b]) { await rig.gate.attach(rig.agent); }
   await a.gate.load(a.agent, ["univer_doc", "ssh_exec"]);
   await b.gate.load(b.agent, ["ssh_exec", "univer_doc"]);
@@ -393,7 +379,7 @@ await check("同输入字节一致：两次渲染 / 两个独立 rig / 不同加
 
 // ── 4. native / 开关 ────────────────────────────────────────────────────────
 await check("native：不启用尾部声明，gate_load 仍进工具表（0.1.8 行为）", async () => {
-  const { gate, host, agent } = makeRig({ executor: makeNativeExecutor() });
+  const { gate, host, agent } = makeRig({ root: makeNativeRoot() });
   const policy = policyFor();
   mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
@@ -410,7 +396,7 @@ await check("native：不启用尾部声明，gate_load 仍进工具表（0.1.8 
 
 await check("freezePtcToolset=false：PTC 下也回到 0.1.8 行为（开关是策略键，不是常量）", async () => {
   assert.equal(DEFAULT_POLICY.freezePtcToolset, true, "默认必须冻结");
-  const { gate, host, agent } = makeRig({ executor: makePtcExecutor(), freeze: false });
+  const { gate, host, agent } = makeRig({ root: makePtcRoot(), freeze: false });
   await gate.attach(agent);
   assert.equal(gate.snapshot(agent).frozen, false);
   await gate.load(agent, ["univer_doc"]);
@@ -428,7 +414,7 @@ await check("坏值不静默改语义：freezePtcToolset 非布尔值按默认 t
 
 // ── 5. gate_invoke 的转发与护栏 ──────────────────────────────────────────────
 await check("gate_invoke：成功转发（未加载的工具也能调，走宿主管线）", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   registerGateTools({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
@@ -441,7 +427,7 @@ await check("gate_invoke：成功转发（未加载的工具也能调，走宿�
 });
 
 await check("gate_invoke：参数错误由宿主管线变成 isError 结果，不静默成功", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   host.registry.set("tail_echo", {
     name: "tail_echo",
@@ -464,7 +450,7 @@ await check("gate_invoke：参数错误由宿主管线变成 isError 结果，�
 });
 
 await check("gate_invoke：目标工具抛错 → isError 结果（不打断整轮）", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   host.registry.set("tail_boom", {
     name: "tail_boom",
@@ -480,7 +466,7 @@ await check("gate_invoke：目标工具抛错 → isError 结果（不打断整�
 });
 
 await check("gate_invoke：自调 / 未知 / 上游隐藏是程序错误（抛错，不是 isError）", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   registerGateTools({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
@@ -499,7 +485,7 @@ await check("gate_invoke：自调 / 未知 / 上游隐藏是程序错误（抛�
 
 // ── 5b. 宿主批量委派失败的补偿（0.3.3 生产体检） ─────────────────────────────
 await check("宿主批量委派失败：自动重试一次并成功（生产日志里 95 次同一条报错）", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   registerGateTools({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
@@ -511,7 +497,7 @@ await check("宿主批量委派失败：自动重试一次并成功（生产日�
 });
 
 await check("宿主批量委派失败：连续两次都失败时，文案要说明「参数没错」且只重试一次", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   registerGateTools({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
@@ -526,7 +512,7 @@ await check("宿主批量委派失败：连续两次都失败时，文案要说�
 });
 
 await check("真实工具报错不触发重试：副作用只做一次（判据是「抛」不是「文案」）", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   failBatchTimes(0);
   let runs = 0;
@@ -549,7 +535,7 @@ await check("真实工具报错不触发重试：副作用只做一次（判据�
 // ── 6. 段落：冻结下搬到尾部，不再改系统提示词 ───────────────────────────────
 await check("段落：冻结下加载段落不进系统提示词，正文搬到声明块（系统提示词逐字节不变）", async () => {
   const { gate, host, policy, agent } = makeRig({
-    executor: makePtcExecutor(),
+    root: makePtcRoot(),
     policy: { capabilities: { "native:read": { tier: 1 }, "native:pwsh": { tier: 1 }, "section:HARNESS_IDENTITY": { tier: 1 } } },
   });
   mountSectionGate({ ctx: host.rootCtx, gate, logger: host.logger, policy });
@@ -589,7 +575,7 @@ await check("段落：冻结下加载段落不进系统提示词，正文搬到�
 // ── 7. 段落保护：tools:sdk / tools:ptc-only 永不被摘（tier=off 也不行） ───────
 await check("段落保护：tools:sdk / tools:ptc-only 内在保护，用户 protected 追加同样生效", async () => {
   const { gate, host, policy, agent } = makeRig({
-    executor: makePtcExecutor(),
+    root: makePtcRoot(),
     policy: {
       capabilities: {
         "section:tools:sdk": { tier: 0 },
@@ -629,7 +615,7 @@ await check("段落保护：tools:sdk / tools:ptc-only 内在保护，用户 pro
 
 // ── 8. gate_load("section:不存在") 不收：按当前清单校验 bare 名 ───────────────
 await check("段落加载校验：不存在的段落进 unknown，真实段落才收；先记录清单再生效", async () => {
-  const { gate, host, policy, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, policy, agent } = makeRig({ root: makePtcRoot() });
   mountSectionGate({ ctx: host.rootCtx, gate, logger: host.logger, policy });
   await gate.attach(agent);
 
@@ -658,7 +644,7 @@ await check("段落加载校验：不存在的段落进 unknown，真实段落�
 
 // ── 9. 段落正文加载时定格：尾部先出正文，后改装配文本也不变 ──────────────────
 await check("段落正文定格：加载时从 inventory 抄正文，后续装配改文不改尾部声明（不出占位）", async () => {
-  const { gate, host, policy, agent } = makeRig({ executor: makePtcExecutor() });
+  const { gate, host, policy, agent } = makeRig({ root: makePtcRoot() });
   mountSectionGate({ ctx: host.rootCtx, gate, logger: host.logger, policy });
   mountTailGate({ ctx: host.rootCtx, gate, policy });
   await gate.attach(agent);
@@ -689,7 +675,7 @@ await check("段落正文定格：加载时从 inventory 抄正文，后续装�
 
 // ── 10. D20 清扫：策略 revision 变了，loaded / emitted 对称清理 ───────────────
 await check("D20 清扫：策略 revision 变了，消失的工具从声明里彻底消失（不留 emitted 幽灵）", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   mountTailGate({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);
@@ -721,7 +707,7 @@ await check("D20 清扫：策略 revision 变了，消失的工具从声明里�
 });
 
 await check("声明字节账：20 次加载只投递新增签名，累计远小于全量重发", async () => {
-  const rig = makeRig({ executor: makePtcExecutor() });
+  const rig = makeRig({ root: makePtcRoot() });
   const { gate, host, agent } = rig;
   mountTailGate({ ctx: host.rootCtx, gate, policy: rig.policy });
   await gate.attach(agent);

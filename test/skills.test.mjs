@@ -31,7 +31,7 @@ import { resolvePolicy, TIER_OFF, TIER_ONDEMAND, TIER_RESIDENT } from "../lib/po
 import { mountSkillGate } from "../lib/prestep.js";
 import { mountSectionGate, CATALOG_SECTION } from "../lib/sections.js";
 import { registerGateTools } from "../lib/proxy.js";
-import { makeHost, makePtcExecutor } from "./host.mjs";
+import { makeHost, makePtcRoot } from "./host.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gate-skills-"));
@@ -294,7 +294,7 @@ await checkAsync("档位优先级：skill:<name> 压过 skillpack:<provider>，�
 await checkAsync("PTC 尾部声明不含技能正文（同一份正文只出现一次）", async () => {
   const rig = makeRig(BASE);
   const agent = await rig.attach();
-  rig.host.setExecutor(agent, makePtcExecutor());
+  rig.host.setRoot(makePtcRoot());
   rig.gate.reapply(agent);
   assert.equal(rig.gate.loadedTextFor(agent), "", "还没加载时声明块为空");
   assert.equal((await rig.gate.loadSkill(agent, "alpha")).ok, true);

@@ -1,18 +1,21 @@
 /**
- * 仅用于离线测试的替身：@deepseek-ai/dsh-tools/pipeline 的两个导出。
+ * 仅用于离线测试的替身：@deepseek-ai/dsh-tools/pipeline 的两个导出（基线 0.2.3-alpha.4）。
  * 真实宿主里它们跑完整执行管线（参数校验 → pre-execute 守卫 → 工具 execute → 输出校验）；
  * 这里只保留本仓需要断言的那部分语义：
  *   - arguments 是 JSON 字符串，解析失败 ⇒ 该条 isError 结果；
- *   - 目标工具不在（暂停限制后的）视图里 ⇒ 该条 isError（真实宿主是 UNKNOWN_TOOL）；
+ *   - 定义只由 pipeline.source.get(name, scope, toolStep) 解析（alpha.4 删掉了第三参与
+ *     tools.view 读法），解析不到 ⇒ 该条 isError（真实宿主是 UNKNOWN_TOOL）；
+ *   - source.reject(exec) 给出拒绝原因时 ⇒ 该条 isError（admission / guard 的等价物）；
  *   - 目标工具的参数不合 schema ⇒ 该条 isError（真实宿主把 ToolArgsError 变成结果，不抛）；
  *   - 工具 execute 抛错 ⇒ 该条 isError。
  * guards / 输出 schema 校验没有本仓可断言的行为，不模拟。
  */
 
 export class ToolExecutionPipeline {
-  constructor(ctx, options) {
+  /** alpha.4：source 必需 —— 定义解析完全交给调用方（闸门转发用 registrations.get 实现）。 */
+  constructor(ctx, source) {
     this.ctx = ctx;
-    this.options = options || {};
+    this.source = source;
   }
 }
 
@@ -49,26 +52,38 @@ export function failBatchTimes(times) {
   failNextBatch = Number(times) || 0;
 }
 
-export async function executeToolBatch(input, pipeline, limit) {
+/** alpha.4 的批量入口：只有 (input, pipeline) 两参；input.toolStep 是这一步的 admission。 */
+export async function executeToolBatch(input, pipeline) {
   if (failNextBatch > 0) {
     failNextBatch -= 1;
     throw new Error("Tool batch execution failed");
   }
   const calls = input && Array.isArray(input.calls) ? input.calls : [];
-  const tools = pipeline && pipeline.ctx && pipeline.ctx.tools;
+  const source = pipeline && pipeline.source;
+  const resolve = (name) => {
+    if (source === undefined || source === null || typeof source.get !== "function") return undefined;
+    try { return source.get(name, input.agent, input.toolStep); } catch { return undefined; }
+  };
   const results = [];
   for (const call of calls) {
     let args;
     try { args = JSON.parse(call.arguments === undefined ? "{}" : call.arguments); }
     catch { results.push({ id: call.id, result: fail("invalid arguments: 不是合法 JSON") }); continue; }
-    let definition;
-    try {
-      const view = tools && typeof tools.view === "function" ? tools.view(input.agent) : undefined;
-      definition = view && view.visible ? view.visible.get(call.name) : undefined;
-    } catch { definition = undefined; }
+    const definition = resolve(call.name);
     if (definition === undefined) {
-      results.push({ id: call.id, result: fail('UNKNOWN_TOOL: ' + call.name) });
+      results.push({ id: call.id, result: fail("UNKNOWN_TOOL: " + call.name) });
       continue;
+    }
+    const exec = {
+      callId: call.id, name: call.name, arguments: args, signal: input.signal, agent: input.agent, toolStep: input.toolStep, definition,
+    };
+    if (typeof source.reject === "function") {
+      let rejection;
+      try { rejection = source.reject(exec); } catch (error) { rejection = error; }
+      if (rejection !== undefined && rejection !== null) {
+        results.push({ id: call.id, result: fail(String((rejection && rejection.message) || rejection)) });
+        continue;
+      }
     }
     const invalid = invalidArguments(definition.parameters, args);
     if (invalid !== undefined) {
@@ -76,7 +91,7 @@ export async function executeToolBatch(input, pipeline, limit) {
       continue;
     }
     try {
-      const value = await definition.execute(args, { ...input, name: call.name, id: call.id });
+      const value = await definition.execute(args, exec);
       results.push({ id: call.id, result: value });
     } catch (error) {
       results.push({ id: call.id, result: fail(String((error && error.message) || error)) });

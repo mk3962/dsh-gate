@@ -1423,7 +1423,7 @@ test("S4G-24 JSON 整份替换与单卡保存遇 409 覆盖服务端保留原提
  * S4G-25 · /skills 缺字段默认开启 + exceptionCount 合并去重计数
  * ═══════════════════════════════════════════════════════════════════════ */
 
-test("S4G-25 /skills 缺省 relay/promote 默认开启且 exceptionCount 按合并后非空成员例外统计", async () => {
+test("S4G-25 /skills 缺省 relay 默认关、promote 默认开，且 exceptionCount 按合并后非空成员例外统计", async () => {
   const fixtures = panelFixtures();
   // fixtures.skills 与 policy.skills 均不提供 activationRelay / activationPromote
   const ctx = await mountPanel({ captureSwitches: true, routes: panelRoutes(fixtures) });
@@ -1431,7 +1431,7 @@ test("S4G-25 /skills 缺省 relay/promote 默认开启且 exceptionCount 按合�
   const relaySwitch = ctx.captured.filter((props) => props["aria-label"] === T["skills.relay"]).pop();
   const promoteSwitch = ctx.captured.filter((props) => props["aria-label"] === T["skills.promote"]).pop();
   assert.ok(relaySwitch && promoteSwitch, "技能页必须渲染 activationRelay 与 activationPromote 开关");
-  assert.equal(relaySwitch["aria-checked"], true, "/skills 缺失时 activationRelay 默认必须为 true");
+  assert.equal(relaySwitch["aria-checked"], false, "/skills 缺失时 activationRelay 默认必须为 false（alpha.4 起默认关）");
   assert.equal(promoteSwitch["aria-checked"], true, "/skills 缺失时 activationPromote 默认必须为 true");
   ctx.mounted.unmount();
 
