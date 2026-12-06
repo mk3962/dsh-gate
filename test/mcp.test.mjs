@@ -529,4 +529,41 @@ const makeFakeHost = (options) => {
   ok("disposeAll：全部 dispose、清登记；空表/重复调用幂等");
 }
 
+// ── 16. knownNames 不把根注册表当可见名（getAll 兜底删除后的契约锁） ────────────────
+{
+  // 根注册表 ≠ 可见名：真宿主 ctx.tools.getAll(scope) 回答「选定的执行根里有什么」
+  // （PTC 根只有 run_code，native 根是普通注册表 —— 里面完全可能有 mcp__* 名字，见 test/host.mjs:8/58）。
+  // 这里把两张可见面都打坏（registrations.getAll / names 抛错 ⇒ viewOf 返回 undefined），
+  // tools.getAll 仍回根条目：旧实现会把根条目当注册名用 —— 多一条「退回根注册表可见名」告警，
+  // 并把前缀撞上的根条目误判成命名空间冲突、误算进工具数。
+  const rootEntries = [{ name: "run_code" }, { name: "mcp__rooted__probe" }];
+  const lines = [];
+  const logger = {
+    info: (text) => lines.push("info " + text),
+    warn: (text) => lines.push("warn " + text),
+    debug: () => undefined,
+  };
+  const brokenViewCtx = {
+    tools: {
+      registrations: { getAll() { throw new Error("registrations.getAll 坏了"); }, get() { return undefined; } },
+      names() { throw new Error("tools.names 坏了"); },
+      getAll() { return rootEntries; },
+      register() { return () => undefined; },
+    },
+    loader: {
+      import() { return Promise.resolve({ apply() {} }); },
+      entries() { return []; },
+    },
+    plugin() { return { dispose: async () => undefined }; },
+  };
+  const rootManager = createMcpManager({ ctx: brokenViewCtx, logger });
+  const rooted = await rootManager.mount("rooted", { command: "x" });
+  assert.equal(rooted.ok, true, "根注册表 ≠ 可见名：getAll 里的 mcp__rooted__probe 不得让 mount 撞命名空间冲突");
+  assert.notEqual(rooted.reason, "conflict", "根条目不是已占用的工具命名空间");
+  assert.equal(rooted.toolCount, 0, "根注册表 ≠ 可见名：run_code / mcp__rooted__probe 都不得计入工具数（不得变成 1）");
+  assert.equal(rootManager.list()[0].toolCount, 0, "list 的 toolCount 同样只认注册名，不认根条目");
+  assert.equal(lines.filter((line) => line.includes("退回根注册表")).length, 0, "根注册表不再当可见名用 —— 不许再有「退回根注册表」这条路（无告警）");
+  ok("knownNames：根注册表 ≠ 可见名（不判冲突、不计数、不再退回兜底）");
+}
+
 console.log("\n全部通过 (" + passed + ")");

@@ -955,7 +955,7 @@ function Read-GateManifest {
 function Update-GateManifest {
   param([string]$ManifestPath, [ValidateSet('Add', 'Remove')][string]$Mode, [string]$DependencySpec = '', [string]$TempDir)
   if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    throw (New-GateError 'NO-NODE' 'PATH 上没有 node（本脚本用 node 往返写 package.json）。请安装 Node >= 20。' 3)
+    throw (New-GateError 'NO-NODE' 'PATH 上没有 node（本脚本用 node 往返写 package.json）。请安装 Node ^24.22.3 || >=26.13.1。' 3)
   }
   $dir = $TempDir
   if (-not $dir) { $dir = [System.IO.Path]::GetTempPath() }
@@ -1206,7 +1206,7 @@ function Invoke-GateInstall {
     # ---- 1) 预检 ----
     Test-GateFaultPoint -Step 'preflight'
     if (-not (Test-Path -LiteralPath $Context.ManifestPath)) { throw (New-GateError 'MANIFEST-MISSING' ('找不到 profile manifest：' + $Context.ManifestPath) 3) }
-    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw (New-GateError 'NO-NODE' 'PATH 上没有 node（本脚本用 node 往返写 package.json）。请安装 Node >= 20。' 3) }
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) { throw (New-GateError 'NO-NODE' 'PATH 上没有 node（本脚本用 node 往返写 package.json）。请安装 Node ^24.22.3 || >=26.13.1。' 3) }
     $dependencySpec = Get-GateDependencySpec -Profile $Context.ProfileDir -SourceDir $Context.SourceDir
     Write-Output '[1/6] 预检通过（进程状态已在上层确认；目标路径存在、node 可用）'
 

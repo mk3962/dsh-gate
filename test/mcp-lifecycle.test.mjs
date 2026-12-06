@@ -45,8 +45,10 @@ function fakeHost(options) {
           get: (name) => (known.has(name) ? { name } : undefined),
         },
         names: (scope) => shapeOf(scope).names,
-        // 根注册表读取（alpha.4 的 tools.getAll）：只有契约漂移时才被 mcp 的兜底路径用到。
-        getAll: (scope) => shapeOf(scope).visible,
+        // 根注册表读取（alpha.4 的 tools.getAll）：返回选定的执行根条目，**不是** visible。
+        // 真宿主任何时候都提供这张面（PTC 根只有 run_code 一条，见 test/host.mjs:8/58），所以这里
+        // 保留它并给出根语义，而不是删掉假装宿主没有该 API；mcp 的 knownNames 已不再读它。
+        getAll: () => [{ name: "run_code" }],
       },
       loader: {
         entries: () => (opts.loaderRows ? opts.loaderRows() : []),
@@ -171,21 +173,23 @@ await check("断连：运行中工具归零 → 相位 disconnected，恢复后�
   assert.equal(manager.lifecycle("srv").detail.includes("tools="), true);
 });
 
-await check("Set-like 注册名不再是契约：非原生 Set 一律当漂移，拒绝读并告警一次", async () => {
+await check("Set-like 注册名不再是契约：非原生 Set 一律当漂移，拒绝读（不计数、不猜、不再退回兜底）", async () => {
   const known = new Set(["mcp__srv__echo"]);
   const setLike = {
     has: (name) => known.has(name),
     [Symbol.iterator]: () => known.values(),
   };
   // alpha.4 保证 names() 给原生 Set；Set-like 就是契约漂移，readToolView 当场抛，
-  // manager 只降级（不虚报工具数、只告警一次），绝不把非 Set 当集合用。
+  // manager 只降级（不虚报工具数），绝不把非 Set 当集合用。根注册表兜底已删除，
+  // 所以这里也不再出现「退回根注册表可见名」的告警：降级就是降级，不假装读到了注册面。
   const host = fakeHost({ known, view: () => ({ visible: [], names: { restrictable: setLike, known: setLike } }) });
   const log = logs();
   const manager = createMcpManager({ ctx: host.ctx, logger: log });
   const mounted = await manager.mount("srv", stdio("ok"));
   assert.equal(mounted.toolCount, 0, "读不到注册面时 toolCount 记 0，不猜");
-  const warnings = log.lines.filter((line) => line.includes("registrations/names"));
-  assert.equal(warnings.length, 1, "降级告警只发一次");
+  const fallbackWarnings = log.lines.filter((line) => line.includes("退回根注册表"));
+  assert.equal(fallbackWarnings.length, 0, "兜底已删除：契约漂移只降级，不再发「退回根注册表可见名」告警");
+  assert.equal(manager.list()[0].toolCount, 0, "list 的 toolCount 同样不退回根注册表（根注册表 ≠ 可见名）");
 });
 
 await check("相位生命周期：未挂 idle → 挂载失败 failed → 卸载后 idle", async () => {

@@ -92,6 +92,25 @@ dsh: UNKNOWN: session event "system/message" carries non-JSON-serializable data
 
 **测试**：新增 `test/section-order.test.mjs`（8 项，含「常驻段缺 order 必须在 gate 出口就抛」这一防复发闸门）；`test/skills.test.mjs` 补常驻段 order 断言；`scripts/effectiveness-cases.mjs` 新增 HF-7 定点破坏用例（去掉目录段 order → 探针必须发现）。
 
+### 十、`engines.node` 与 CI 矩阵对齐宿主基线
+
+- **`engines.node`**：`>=20` → `^24.22.3 || >=26.13.1`，**逐字照抄 DSH 0.2.3-alpha.4 自身的区间**（不写 `>=24`：会把宿主明确排除的 25.x 放进来，并丢掉 `24.22.3` 这个补丁地板）。本版的立论是「不保留装得上但跑不了的组合，版本不匹配在安装期即失败」，而 `>=20` 恰好就是这种组合——装得上，宿主自己拒绝启动，与已收紧的 `dsh.engines.dsh` 自相矛盾。
+- **CI 矩阵**：`ci.yml` 的 `node: [20, 22]` → `[24, 26]`；`release.yml` 的 `node-version: 20` → `24`。原矩阵测的是用户永远命中不了的运行时，真正的 24/26 反而零证据——换矩阵不是失去覆盖，是把预算挪到真机上。
+- **门禁 G92.2 改派生式**：`scripts/check-spec.mjs` 原先硬编码「`ci.yml` 必须出现 20 与 22」，基线一动就会「正确地红一次、然后被人肉改字面量」。现在从 `package.json` 的 `engines.node` 派生允许的 major 集合，再断言 `matrix.node` 覆盖每一个 major（`^24.22.3 || >=26.13.1` → `{24, 26}`）；派生不出或解析不到矩阵即 FAIL。仓库零依赖，不引第三方 semver。
+- **文档消歧**：`README.md` / `docs/TROUBLESHOOTING.md` / `scripts/dsh-gate-deploy.psm1` 同步新区间，并点明「**安装期** node 需满足该区间，**运行期** node 由宿主决定（DSH 自带 runtime）」——把两个 node 概念分开，免得后人误以为运行期也要这个 node 而反手放松回去。
+- `lib/skills.js` 租约释放处「engines node>=20 不能用 `await using`」的注释前提已不成立（24.x 支持该语法），改为真实理由：语法糖在不支持的运行时会直接 SyntaxError，且旧实现的租约可能根本没有 `Symbol.asyncDispose`，显式特性探测让两种情况都安全降级。实现未变。
+
+### 十一、发版前审查收口（P1 应改 6 条）
+
+发版前 code-review 判定「有条件通过」，阻断 0、应改 6、可选 8。本版本收掉全部 6 条应改：
+
+- **删除 `lib/mcp.js` 的错误兜底**：`knownNames` 在宿主视图读不到时曾退回 `ctx.tools.getAll(scope)`，而 `getAll` 是**选定的根注册表**（PTC 根只含一条 `run_code`），不是可见名——降级路径下 `countTools` 会恒 0，即 0.9.x 修过的「面板 MCP 工具数恒 0」复发，且告警文案本身就是错的。现在 `knownNames` 只在视图可读时返回 `view.knownNames`，否则诚实返回 `undefined`，交 `countTools` 退回 `visibleNames`。
+- **收敛 `reapply` 的抛错半径**：视图读法改硬失败后 `reapply` 会抛，而 5 个调用点是裸调（其中 `callThrough` 的 `finally` 抛错会顶掉已转发的结果，把 `gate_invoke` 从「返回 isError 结果」变成「整条抛异常」；宿主的 `emit` 是 `dispatch().map(cb => cb())` 链，一个监听者抛错会打断同事件其它插件）。新增 `reapplyQuietly(agent, where)` 走 `noteSwallowed` 记账，`gate-load` / `call-through` / `section-reapply` / `skills-sync` / `skill-activate` 五处全部改用；契约错样本额外带 `contractItem`，诊断端点不必翻原始 message 就能看出漂移的是哪一项。
+- **删除只 rethrow 的死 `try/catch`**（`lib/host-adapter.js`）：`try { registrations.getAll(scope) } catch (error) { throw error }` 等价于没有 try/catch，且注释说的是「根注册表读不到」而这里读的是 `registrations.getAll`。
+- **头注释口径统一**：原注释把 `tools.getAll` 列进「必需契约缺失即抛」，下一条又写执行器判定 fail-open，与实现（全程 fail-open，已被 `test/host-adapter.test.mjs` 锁成行为）矛盾。改为「四项必需契约 + 执行器判定**刻意** fail-open」，并写明理由：无可用根是正常运行态（PTC 根未挂载、native 根未装），不是契约漂移，当契约错会让插件在合法宿主上启动即退场。
+- **`gate.example.json` 关掉风险开关**：`skills.activationRelay` 由 `true` 改 `false`——与 `SKILLS_DEFAULTS.activationRelay` 相反，示例在教用户打开一个已知有写坏会话风险的开关。门禁 G90.10 原先只比顶层键与 `version`，故此漂移照样 PASS；现已补嵌套值断言。
+- **测试不再固化错误语义**：`test/mcp-lifecycle.test.mjs` 的假宿主曾写 `getAll = visible`，与同仓 `test/host.mjs` 的定义相反；`test/mcp.test.mjs` 的 `hiddenCtx` 根本不提供 `getAll`，使上述兜底分支零覆盖——这正是「测试全绿不能作为适配正确证据」的实例。新增用例锁死「根注册表 ≠ 可见名」：视图读不到而 `getAll` 返回根条目时，冲突检测不得把它当已占用命名空间，`countTools` 也不得把它计入。
+
 ## [0.9.0] — 2026-11-30
 
 0.9.0 完成 **`<gate-loaded>` / `<gate-tail>` 双通道拆责与已加载态三模块重构**，修复 PTC 冻结模式下工具/技能声明与尾注自愈耦合导致的重复注入与上下文膨胀问题，并同步补齐护栏识别、上下文保护配置与 WSL 实机验收链路。

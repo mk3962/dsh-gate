@@ -16,7 +16,7 @@ DeepSeek Harness 的工具闸门：按策略把工具分到三个层，决定哪
 
 或从 Release 下载 `dsh-gate-<version>.tgz`，在插件市场本地安装。安装脚本会把 patch 写入 `cordis.patch.yml`；卸载时只删自己写的那几行，profile 里其它内容保持不动。
 
-要求：Node.js >= 20；Windows 上安装脚本用 PowerShell 5.1 执行（脚本为 UTF-8 with BOM）。
+要求：**安装期** Node.js（安装脚本用的是你 PATH 上的 node）需满足 `^24.22.3 || >=26.13.1`，与宿主一致；**运行期**的 Node 由宿主决定，DSH 自带 runtime，与本要求无关。Windows 上安装脚本用 PowerShell 5.1 执行（脚本为 UTF-8 with BOM）。
 
 ## 策略
 

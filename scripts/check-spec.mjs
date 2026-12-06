@@ -410,6 +410,20 @@ async function checkExampleTemplate() {
     return { status: "FAIL", detail: "gate.example.json 与空模板顶层键不一致：缺 " + JSON.stringify(missing) + "，多 " + JSON.stringify(extra) };
   }
   if (example.version !== template.version) return { status: "FAIL", detail: "示例 version=" + example.version + " ≠ 模板 " + template.version };
+  // 嵌套值也要比：顶层键 + version 一致并不说明形态学对得上。gate.example.json 曾把
+  // skills.activationRelay 写成 true（schema 默认 false），顶层键检查照样 PASS。
+  if (typeof schema.SKILLS_DEFAULTS !== "object" || schema.SKILLS_DEFAULTS === null) {
+    return { status: "FAIL", detail: "lib/policy-schema.js 缺导出的 SKILLS_DEFAULTS，无法校验示例的 skills.activationRelay" };
+  }
+  const exampleRelay = example.skills !== undefined && example.skills !== null ? example.skills.activationRelay : undefined;
+  const schemaRelay = schema.SKILLS_DEFAULTS.activationRelay;
+  if (exampleRelay !== schemaRelay) {
+    return {
+      status: "FAIL",
+      detail: "示例 skills.activationRelay=" + exampleRelay + " ≠ SKILLS_DEFAULTS.activationRelay=" + schemaRelay
+        + "，示例不得教用户打开/关闭与默认相反的开关",
+    };
+  }
   return { status: "PASS", detail: "示例与空模板顶层键一致（" + exampleKeys.length + " 个键）" };
 }
 
@@ -512,8 +526,10 @@ async function checkChangelogCompleteness() {
 async function checkEffectivenessRegistry() {
   const mod = await importModule("scripts/effectiveness-cases.mjs");
   const cases = mod.CASES;
+  // 必填集合从注册表派生：新增用例只要进了 CASES 就自动受检，不再靠人肉同步字面量。
   const need = ["HF-1", "HF-2", "HF-3", "HF-4", "HF-5", "HF-6"];
   for (let i = 10; i <= 16; i += 1) need.push("I-" + i);
+  for (const entry of cases) if (!need.includes(entry.id)) need.push(entry.id);
   const problems = [];
   for (const id of need) if (!cases.some((entry) => entry.id === id)) problems.push("缺用例 " + id);
   const pending = [];
@@ -535,7 +551,34 @@ async function checkEffectivenessRegistry() {
     if (typeof entry.probe !== "string" || entry.probe.length < 40) problems.push(entry.id + " 探针过短");
   }
   if (problems.length > 0) return { status: "FAIL", detail: problems.join("；") };
-  return { status: "PASS", detail: "13 条用例（HF-1–HF-6 + I-10–I-16）锚点全部命中且唯一" + (pending.length > 0 ? "；待集成 " + pending.length + " 条：" + pending.join("、") + "（strict 模式仍失败）" : "") };
+  return { status: "PASS", detail: cases.length + " 条用例（" + cases.map((entry) => entry.id).join("、") + "）锚点全部命中且唯一" + (pending.length > 0 ? "；待集成 " + pending.length + " 条：" + pending.join("、") + "（strict 模式仍失败）" : "") };
+}
+
+/**
+ * engines.node range → 允许的 major 集合。仓库零依赖，不引第三方 semver，够用即止：
+ * 每个版本号取 major —— "^24.22.3 || >=26.13.1" → {24, 26}；">=20" → {20}；"^20.11.0" → {20}。
+ * 遇到解析不出的 range 返回空集，由调用方判 FAIL（基线与 CI 必须能对上，不能猜）。
+ */
+function engineMajors(range) {
+  const majors = new Set();
+  for (const match of String(range).matchAll(/(\d+)(?:\.\d+){0,2}/g)) majors.add(Number(match[1]));
+  return majors;
+}
+
+/** 从 ci.yml 解析 matrix 的 node 列表：内联 `node: [24, 26]` 或块状 `node:\n  - 24`；解析不到返回 undefined。 */
+function ciNodeMatrix(ciText) {
+  const text = lf(ciText);
+  const inline = /node:\s*\[([^\]]*)\]/.exec(text);
+  if (inline !== null) {
+    const list = inline[1].split(",").map((token) => token.trim()).filter((token) => /^\d+$/.test(token)).map(Number);
+    if (list.length > 0) return list;
+  }
+  const block = /node:\s*\n((?:[ \t]*-[ \t]*\d+[ \t]*\n)+)/.exec(text);
+  if (block !== null) {
+    const list = block[1].split("\n").map((line) => line.trim()).filter((line) => /^- \d+$/.test(line)).map((line) => Number(line.slice(1).trim()));
+    if (list.length > 0) return list;
+  }
+  return undefined;
 }
 
 function checkCiWorkflows() {
@@ -545,11 +588,31 @@ function checkCiWorkflows() {
   if (!existsSync(release)) return { status: "FAIL", detail: "缺 .github/workflows/release.yml" };
   const ciText = readFileSync(ci, "utf8");
   const releaseText = readFileSync(release, "utf8");
+  const pkg = JSON.parse(readText("package.json"));
   const problems = [];
   for (const token of ["windows-latest", "ubuntu-latest", "check-spec.mjs", "run-tests.mjs", "verify-effectiveness.mjs", "test:seam:s5"]) {
     if (!ciText.includes(token)) problems.push("ci.yml 缺 " + token);
   }
-  if (!/node:\s*\[?\s*20/.test(ciText) || !ciText.includes("22")) problems.push("ci.yml 未覆盖 Node 20/22");
+  // 派生式（不硬编码 20/22）：基线抬到 ^24.22.3 || >=26.13.1 时 CI 矩阵跟着变，
+  // 门禁只负责「每个允许的 major 都被 matrix.node 覆盖」，不再要求人肉改这里的字面量。
+  const engineRange = pkg.engines !== undefined && pkg.engines !== null ? pkg.engines.node : undefined;
+  if (typeof engineRange !== "string" || engineRange.length === 0) {
+    problems.push("package.json 缺 engines.node，无法派生 CI 的 Node major 矩阵");
+  } else {
+    const majors = engineMajors(engineRange);
+    const matrix = ciNodeMatrix(ciText);
+    const majorText = [...majors].sort((a, b) => a - b).join(", ");
+    if (majors.size === 0) {
+      problems.push("engines.node=" + engineRange + " 解析不出任何版本号，无法派生 major 集合");
+    } else if (matrix === undefined) {
+      problems.push("engines.node=" + engineRange + " 派生 major={" + majorText + "}，ci.yml 解析不到 matrix.node 列表（期望 node: [" + majorText + "]）");
+    } else {
+      const missing = [...majors].sort((a, b) => a - b).filter((major) => !matrix.includes(major));
+      if (missing.length > 0) {
+        problems.push("engines.node=" + engineRange + " 派生 major={" + majorText + "}，ci.yml matrix.node=[" + matrix.join(", ") + "] 未覆盖 " + missing.join(", "));
+      }
+    }
+  }
   for (const token of ["tags:", "v*", "npm pack", "release"]) {
     if (!releaseText.includes(token)) problems.push("release.yml 缺 " + token);
   }

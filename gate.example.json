@@ -53,7 +53,7 @@
   "narrowPassThrough": 12,
   "skills": {
     "takeover": true,
-    "activationRelay": true,
+    "activationRelay": false,
     "activationPromote": true,
     "off": [],
     "imports": []

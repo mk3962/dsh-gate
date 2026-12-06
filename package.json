@@ -87,7 +87,7 @@
     "url": "https://github.com/mk3962/dsh-gate/issues"
   },
   "engines": {
-    "node": ">=20"
+    "node": "^24.22.3 || >=26.13.1"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": ">=0.2.3-alpha.4"
