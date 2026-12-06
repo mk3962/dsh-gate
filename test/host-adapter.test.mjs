@@ -1,6 +1,6 @@
 /**
  * D14：所有「只有宿主知道」的读取都走这一层。
- * 本测试用假宿主锁定三件事：能力探测只一次、读不到不抛错、派发隔离且不吞监听者。
+ * 本测试用假宿主锁定三件事：能力探测只一次、四项契约探测缺失即抛错（票 05）、派发隔离且不吞监听者。
  */
 import assert from "node:assert/strict";
 import {
@@ -71,9 +71,15 @@ check("工具视图两条读法：ctx.get('tools') 优先，ctx.tools 兜底", (
   assert.deepEqual([...viaCtx.knownNames(undefined)], ["todo_write"]);
   assert.deepEqual([...viaCtx.visibleNames(undefined)], ["todo_write"], "可迭代集合也认");
 
+  // 票 05：tools.view 是必需契约 —— 缺失/抛错都必须显式失败并点名，不再退化成 undefined。
   const broken = createHostAdapter(fakeCtx({ tools: { view: () => { throw new Error("宿主形状变了"); } } }));
-  assert.equal(broken.toolView(undefined), undefined, "读不到返回 undefined，绝不抛错");
-  assert.equal(broken.knownNames(undefined), undefined);
+  assert.throws(() => broken.toolView(undefined), /tools\.view.*宿主形状变了/, "读取抛错必须带出原始原因");
+  assert.throws(() => broken.knownNames(undefined), /tools\.view/);
+  assert.throws(
+    () => createHostAdapter(fakeCtx({})).toolView(undefined),
+    /tools\.view/,
+    "没有 tools 服务同样点名 tools.view",
+  );
 });
 
 check("执行器三路：类名优先 → describe().schemas → 判不出就 unknown", () => {
@@ -88,7 +94,16 @@ check("执行器三路：类名优先 → describe().schemas → 判不出就 un
   const manySchemas = make({ describe: () => ({ schemas: [{ name: "read" }, { name: "write" }] }) });
   assert.deepEqual(manySchemas.detectExecutor(undefined), { kind: "native", reason: "schemas" });
 
-  assert.deepEqual(make(undefined).detectExecutor(undefined), { kind: "unknown", reason: "no-executor" });
+  // 票 05：selectExecutor **能力**是必需契约 —— 服务缺失、方法缺失、读取抛错都抛错并点名。
+  // 但「能力在、这个 agent 没选中执行器」仍按工单 07 的硬前提 fail-open（unknown），不猜；
+  // 「选出了却认不出来」同样是 unknown —— 那属于宿主实现差异，不是契约漂移。
+  assert.throws(() => createHostAdapter(fakeCtx({})).selectExecutor(undefined), /tools\.selectExecutor/, "没有 tools 服务");
+  assert.throws(
+    () => createHostAdapter(fakeCtx({ tools: { view: () => ({ visible: new Map(), knownNames: new Set() }) } })).selectExecutor(undefined),
+    /tools\.selectExecutor/,
+    "有 tools 服务但没 selectExecutor 方法",
+  );
+  assert.deepEqual(make(undefined).detectExecutor(undefined), { kind: "unknown", reason: "no-executor" }, "能力在但没选中 ⇒ fail-open");
   assert.deepEqual(make(new MysteryExecutor()).detectExecutor(undefined), { kind: "unknown", reason: "unrecognized-executor" });
   const throwing = make({ describe: () => { throw new Error("describe 炸了"); } });
   assert.deepEqual(throwing.detectExecutor(undefined), { kind: "unknown", reason: "unrecognized-executor" });
@@ -437,12 +452,16 @@ check("确定性用户消息与子代理判定", () => {
   assert.equal(adapter.isSubagent(undefined), false);
 });
 
-check("loader 条目：生成器/数组都认，缺服务当空表；preset 租约缺能力返回 undefined", async () => {
+check("loader 条目：生成器/数组都认，缺服务或读失败都点名 loader.entries 抛错；preset 租约缺能力返回 undefined", async () => {
   const gen = createHostAdapter(fakeCtx({ loader: { entries: function* () { yield { name: "a" }; yield { name: "b" }; } } }));
   assert.deepEqual(gen.loaderEntries(), [{ name: "a" }, { name: "b" }]);
   const arr = createHostAdapter(fakeCtx({ loader: { entries: () => [{ name: "c" }] } }));
   assert.deepEqual(arr.loaderEntries(), [{ name: "c" }]);
-  assert.deepEqual(createHostAdapter(fakeCtx({})).loaderEntries(), []);
+  // 票 05：loader.entries 是必需契约，缺服务不再当空表。
+  assert.throws(() => createHostAdapter(fakeCtx({})).loaderEntries(), /loader\.entries/, "没有 loader 服务");
+  assert.throws(() => createHostAdapter(fakeCtx({ loader: {} })).loaderEntries(), /loader\.entries/, "有服务没方法");
+  const boom = createHostAdapter(fakeCtx({ loader: { entries: () => { throw new Error("entries 炸了"); } } }));
+  assert.throws(() => boom.loaderEntries(), /loader\.entries.*entries 炸了/);
 
   assert.equal(await createHostAdapter(fakeCtx({})).acquirePresetScope("default"), undefined);
   const scope = { preset: "default" };

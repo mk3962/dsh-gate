@@ -251,12 +251,24 @@ test("no change returns the original decision object (byte-stable no-op)", async
   assert.equal(next, decision, "什么都没变时必须原对象返回");
 });
 
-test("surface probing degrades safely when the host shape is missing", async () => {
-  assert.deepEqual(activeSurfaceMessages(undefined), []);
-  assert.deepEqual(activeSurfaceMessages({}), []);
-  assert.deepEqual(activeSurfaceMessages({ session: { surface: { nodes: [1, 2] } } }), [], "缺 eventAt 时不许抛");
+test("surface probing fails loudly and names the missing contract item", async () => {
+  // 票 05：这四处是目标宿主上的**必需契约**，缺失时必须显式抛错并指明是哪一项，
+  // 不再退化成「没有表面信息」（那会让 <gate-tail> 在真机上静默重复注入）。
+  assert.throws(() => activeSurfaceMessages(undefined), /agent\.session/, "没有 agent 就没有会话契约");
+  assert.throws(() => activeSurfaceMessages({}), /agent\.session/, "agent 没有 session");
+  assert.throws(() => activeSurfaceMessages({ session: {} }), /session\.surface/, "有 session 没有 surface");
+  assert.throws(
+    () => activeSurfaceMessages({ session: { surface: {} } }),
+    /session\.surface\.nodes/,
+    "缺 nodes 必须点名 session.surface.nodes",
+  );
+  assert.throws(
+    () => activeSurfaceMessages({ session: { surface: { nodes: [1, 2] } } }),
+    /session\.eventAt/,
+    "缺 eventAt 必须点名 session.eventAt",
+  );
   const throwing = { session: { surface: { nodes: [1] }, eventAt: () => { throw new Error("boom"); } } };
-  assert.deepEqual(activeSurfaceMessages(throwing), []);
+  assert.throws(() => activeSurfaceMessages(throwing), /session\.eventAt.*boom/, "读取抛错同样是契约漂移");
   const mixed = {
     session: {
       surface: { nodes: [1, 2, 3] },
@@ -266,11 +278,10 @@ test("surface probing degrades safely when the host shape is missing", async () 
     },
   };
   assert.deepEqual(activeSurfaceMessages(mixed).map((message) => message.id), ["u1", "u2"]);
-  // Coordinator still works with no surface at all (every declaration is missing).
+  // 契约缺失不许被吞成「一切都没声明」：协调器必须把错误抛给宿主，而不是静默重发。
   const rig = makeRig({ session: null });
   rig.loadedState.markLoaded(rig.agent, ["univer_doc"]);
-  const next = await run(rig);
-  assert.equal(next.messages.length, 1, "没有表面也照常投递声明");
+  await assert.rejects(run(rig), /宿主契约缺失 — agent\.session/, "没有表面时协调器必须显式失败并点名");
 });
 
 test("constructor contract: loadedState and renderer are required", () => {
