@@ -30,8 +30,8 @@ export const CASES = [
     "title": "限制完整契约：deny 去重排序、受保护名不可撤销、同目标幂等",
     "target": "lib/restriction.js",
     "requires": [],
-    "anchor": "      if (protectedNames.has(name)) continue;   // 受保护名绝不被撤销（也绝不进 deny）",
-    "replacement": "      if (false) continue;",
+    "anchor": "      if (protectedNames.has(name)) { note(DIAG_SKIPPED_NAME, name + \"（受保护名）\"); continue; }",
+    "replacement": "      if (false) { note(DIAG_SKIPPED_NAME, name + \"（受保护名）\"); continue; }",
     "probe": "import assert from \"node:assert/strict\";\nimport { createRestriction, MODE_LIMITED, MODE_NONE } from \"./lib/restriction.js\";\nconst calls = [];\nconst restriction = createRestriction({ protectedNames: new Set([\"secret\"]), restrict: (target) => { calls.push(target.deny.slice()); return () => {}; } });\nrestriction.apply({ mode: MODE_LIMITED, deny: [\"b\", \"secret\", \"b\", \"a\"] });\nassert.deepEqual(calls, [[\"a\", \"b\"]], \"受保护名必须被排除，deny 必须去重排序\");\nrestriction.apply({ mode: MODE_LIMITED, deny: [\"b\", \"a\"] });\nassert.equal(calls.length, 1, \"同目标必须幂等短路\");\nrestriction.apply({ mode: MODE_NONE });\nassert.equal(restriction.state().mode, MODE_NONE);\nconsole.log(\"PROBE OK HF-2\");"
   },
   {

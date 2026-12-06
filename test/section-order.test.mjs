@@ -26,10 +26,25 @@ const check = (name, fn) => { fn(); checks.push(name); };
 /** 宿主自有段落的 order 实测上界（dsh-system-prompt：harness:identity=-1000 … tool:workflow=2600）。 */
 const HOST_MAX_ORDER = 2600;
 
-check("order 保留带在宿主段落上界之上", () => {
-  assert.ok(GATE_SECTION_ORDER_BASE > HOST_MAX_ORDER, "gate 段落必须恒排宿主段落之后");
-  assert.ok(CATALOG_SECTION_ORDER >= GATE_SECTION_ORDER_BASE);
-  assert.ok(RESIDENT_SKILL_SECTION_ORDER > CATALOG_SECTION_ORDER, "先目录、后正文");
+/** 宿主 dsh-system-prompt 的排序口径：先 order 升序，同 order 再按 name。 */
+const sortSections = (rows) => [...rows].sort((a, b) => a.order - b.order
+  || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+check("按宿主排序口径实测：gate 段落恒在宿主段落之后，目录先于常驻正文", () => {
+  // 三个常量互相比较（base >= base、base+1 > base）是同义反复，什么都证明不了。
+  // 这里直接拿宿主的两条边界段落 + gate 的两段跑一遍宿主的比较器，断言**最终顺序**。
+  const rows = [
+    withGateSectionOrder({ name: "gate-skill:tdd", text: "" }, RESIDENT_SKILL_SECTION_ORDER),
+    { name: "tool:workflow", order: HOST_MAX_ORDER },
+    withGateSectionOrder({ name: "gate-catalog", text: "" }, CATALOG_SECTION_ORDER),
+    { name: "harness:identity", order: -1000 },
+  ];
+  assert.deepEqual(
+    sortSections(rows).map((row) => row.name),
+    ["harness:identity", "tool:workflow", "gate-catalog", "gate-skill:tdd"],
+    "宿主段落在前；gate 内部目录先于常驻正文",
+  );
+  assert.ok(GATE_SECTION_ORDER_BASE > HOST_MAX_ORDER, "保留带起点必须高于实测宿主上界（HostMaxOrder=" + HOST_MAX_ORDER + "）");
 });
 
 check("两个 order 都是有限 number（宿主注册时会 Number.isFinite 校验）", () => {

@@ -178,14 +178,26 @@ check("执行器判据：根注册表条目数（一条 run_code ⇒ ptc，多�
   );
 });
 
-check("toolDefinition：注册面单条读取，读不到返回 undefined（供转发 pipeline 的 source.get）", () => {
+check("toolDefinition：三态分明 —— 未注册 undefined / 契约缺失抛点名 / 读取抛错原样上抛", () => {
   const definition = { name: "read", execute: () => "ok" };
   const adapter = createHostAdapter(fakeCtx({
     tools: fakeTools({ get: (name) => (name === "read" ? definition : undefined) }),
   }));
   assert.equal(adapter.toolDefinition(undefined, "read"), definition);
-  assert.equal(adapter.toolDefinition(undefined, "nope"), undefined);
-  assert.equal(createHostAdapter(fakeCtx({})).toolDefinition(undefined, "read"), undefined, "没有 tools 服务也不抛");
+  assert.equal(adapter.toolDefinition(undefined, "nope"), undefined, "未注册是合法语义，管线据此报 UNKNOWN_TOOL");
+  assert.throws(
+    () => createHostAdapter(fakeCtx({})).toolDefinition(undefined, "read"),
+    /tools\.registrations\.get/,
+    "没有 tools 服务要点名契约项，不得塌成 undefined",
+  );
+  const broken = createHostAdapter(fakeCtx({
+    tools: fakeTools({ get: () => { throw new Error("绑定还没就绪"); } }),
+  }));
+  assert.throws(
+    () => broken.toolDefinition(undefined, "read"),
+    /绑定还没就绪/,
+    "读取抛错是真实运行态，原样上抛，不伪装成未注册",
+  );
 });
 
 check("隔离派发：一个监听者抛错不影响其余，回执计数准确", () => {

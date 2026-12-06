@@ -55,7 +55,7 @@ alpha.4 的 `ToolsService` 公开面只剩 `isEmpty / admits / candidates / cand
   - 旧 `view.visible` ← `tools.registrations.getAll(scope)`（走 `visible(scope)`，**不需要根注册表**）；同名不同定义对象视为宿主歧义，当场抛错而不是悄悄取第一条。
   - 旧 `view.restrictableNames` ← `tools.names(scope).restrictable`；旧 `view.knownNames` ← `tools.names(scope).known`；`own = known − restrictable`。
 - **保留导出形状、只换实现**：`toolView(agent)` 仍返回 `{ visible, restrictableNames, knownNames }`，因此 `lib/gate.js` 的 `globalView / ownNamesOf / visibleOf / scopedViewOf / narrowPassThroughFor / reapply` 与 `lib/upstream.js` 的 `computeSurface` 全部无需改语义。
-- **新增 `toolDefinition(agent, name)`**：读 `tools.registrations.get(name, scope)`，读不到返回 `undefined`（不抛），供自建 pipeline 的 source 使用。
+- **新增 `toolDefinition(agent, name)`**：读 `tools.registrations.get(name, scope)`，供自建 pipeline 的 source 使用。**三态分明**：未注册 ⇒ `undefined`（合法语义，管线据此报 `UNKNOWN_TOOL`）；缺 `tools` 服务或缺 `registrations.get` ⇒ 抛 `HostContractError` 并点名契约项；读取本身抛错（绑定未就绪等真实运行态）⇒ 原样上抛。此前把三者都塌成 `undefined`，契约错会被下游翻译成「当前对该 agent 不可见/未注册」，把宿主问题当成策略问题去查。
 - **PTC 判据换成根条目（`detectExecutor`）**：旧判据（`constructor.name === "PtcExecutor"` → `describe().schemas` 恰只一条 `run_code`）在 alpha.4 全部失效（类名改为 `PtcToolRegistry` / `NativeToolRegistry`，`describe()` 已删）。新判据读 `tools.getAll(agent)`：恰一条且名为 `run_code` ⇒ `ptc`（`reason: "root-entries"`）；多条 ⇒ `native`；空 ⇒ `unknown/empty-root`；恰一条非 `run_code` ⇒ `unknown/unrecognized-root`；抛 `ToolRegistryUnavailableError` ⇒ `unknown/no-root`。
 - **删除** `selectExecutor` 导出、`PTC_EXECUTOR_CLASS` / `NATIVE_EXECUTOR_CLASS` 常量与全部 `describe()` 判据；`RUN_CODE_TOOL_NAME` 保留（`restriction.js` 复用）。
 - **`restrict` 仍成立但有两条新约束**：必须 scoped ctx（无 scope 抛错）；`deny` / `allow` **点名 `run_code` 会无条件抛错**。`lib/restriction.js` 的 `normalizeTarget` 因此把 `run_code` 与 `protectedNames` 同级硬过滤。
