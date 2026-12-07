@@ -70,6 +70,7 @@ const DEFAULTS = {
   skipConfig: false,
   skipPtc: false,
   skipNative: false,
+  skipTakeover: false,
   help: false,
 };
 
@@ -92,7 +93,7 @@ const USAGE = [
   "  --marker <text>               literal the PTC task prints after a successful invoke",
   "  --allow-loaded-index          downgrade 'no full index in <gate-loaded>' to WARN",
   "  --require-billion-context     make 'billion-context not installed' a FAIL instead of WARN",
-  "  --skip-install | --skip-config | --skip-ptc | --skip-native",
+  "  --skip-install | --skip-config | --skip-ptc | --skip-native | --skip-takeover",
   "  --run-timeout-ms <n>          per dsh run timeout, ms      (default: 300000)",
   "  --step-timeout-ms <n>         per WSL command timeout, ms  (default: 180000)",
   "  --report <path>               write the machine-readable report JSON here",
@@ -109,7 +110,7 @@ function parseArgs(argv) {
   const num = new Set(["run-timeout-ms", "step-timeout-ms"]);
   const bool = new Set([
     "dry-run", "probe", "allow-loaded-index", "require-billion-context", "keep-temp",
-    "skip-install", "skip-config", "skip-ptc", "skip-native", "help",
+    "skip-install", "skip-config", "skip-ptc", "skip-native", "skip-takeover", "help",
   ]);
   const camel = (name) => name.replace(/-([a-z])/g, (_, char) => char.toUpperCase());
   for (let i = 0; i < argv.length; i += 1) {
@@ -385,6 +386,24 @@ const PTC_PROMPT = [
 
 const NATIVE_PROMPT = "Reply with exactly: ok";
 
+/**
+ * Takeover prompt (ticket 11): four identical bash calls, one per run_code program.
+ * The host's repeat-tool-reminder fires at 3 consecutive identical calls and the gate's
+ * guard fires too — after the takeover only ONE of them may reach the surface.
+ *
+ * The tool is deliberately "bash": every entry of repeatGuard.exclude (wait_agent,
+ * todo_write, list_agents, job_list, team_task_list) is transparent and would never
+ * trigger either guard, so using one of them makes the run prove nothing.
+ */
+const TAKEOVER_PROMPT = [
+  "Repeat the SAME run_code program SIX times, one program per step, and change NOTHING between steps.",
+  "The program body must be byte-for-byte identical every time; copy it exactly as written here:",
+  "const r = await tools.bash({ command: \"echo TAKEOVER_PROBE\", description: \"repeat probe\" });",
+  "inspect(r);",
+  "Do not add comments, do not rephrase, do not vary whitespace, do not call any other tool.",
+  "Do not stop early for any reason — six repetitions, then print DONE.",
+].join(" ");
+
 const fill = (template, opts) => template.split("__TARGET__").join(opts.targetTool).split("__MARKER__").join(opts.marker);
 
 /* ---------------------------------------------------------------------- main */
@@ -427,6 +446,8 @@ async function main() {
   const ptcErr = path.posix.join(artifacts, "ptc.err");
   const nativeNdjson = path.posix.join(artifacts, "native.ndjson");
   const nativeErr = path.posix.join(artifacts, "native.err");
+  const takeoverNdjson = path.posix.join(artifacts, "takeover.ndjson");
+  const takeoverErr = path.posix.join(artifacts, "takeover.err");
 
   console.log("dsh-gate WSL acceptance harness");
   console.log("  mode          : " + (opts.dryRun ? "DRY-RUN (no WSL mutation)" : "EXECUTE"));
@@ -629,6 +650,110 @@ async function main() {
       for (const check of analysis.payload.checks || []) record(check.id, check.status, check.detail);
       if (analysis.payload.stats) notes.push("native stats: " + JSON.stringify(analysis.payload.stats));
     }
+  }
+
+  /* step 6 ---------------------------------------------------------------- */
+  // A/B 对照：关掉护栏跑一次（宿主提醒应当出现），再打开跑一次（宿主提醒必须消失）。
+  //
+  // 为什么必须 A/B：「宿主提醒 = 0 条」单独看毫无意义 —— 宿主的判据只认连续相同调用，
+  // PTC 下 run_code 与内层 bash 交替落事件会把链重置，所以 0 条完全可能只是「压根没触发」。
+  // 首版只断言 0 条，去掉 prepend 注入缺陷后仍然全绿，等于什么都没测到。
+  // 只有先证明「关掉时它会来」，才能把「打开时它不来」算作接管的功劳。
+  step(6, "takeover A/B — guard off must SHOW the host reminder, guard on must HIDE it");
+  const guardPath = path.posix.join(opts.dshHome, "gate.json");
+  const setGuard = (enabled) => runRemote(opts, "set repeatGuard.enabled=" + enabled, [
+    "set -uo pipefail",
+    REMOTE_PATH,
+    "node -e " + shq(
+      'const fs=require("fs");const p=process.argv[1];const v=process.argv[2]==="1";'
+      + 'const j=JSON.parse(fs.readFileSync(p,"utf8"));'
+      + 'j.repeatGuard=Object.assign({},j.repeatGuard,{enabled:v});'
+      + 'fs.writeFileSync(p,JSON.stringify(j,null,2),"utf8");'
+      + 'process.stdout.write("<<<JSON\\n"+JSON.stringify({enabled:v})+"\\nJSON>>>")'
+    ) + " " + shq(guardPath) + " " + (enabled ? "1" : "0"),
+    "exit 0",
+  ].join("\n"), { quiet: true });
+
+  if (opts.skipTakeover) {
+    skip("S6.TAKEOVER_AB", "--skip-takeover");
+  } else if (opts.dryRun) {
+    plan("A/B takeover probe on " + opts.profilePtc, [
+      "A: set repeatGuard.enabled=false, run 4 identical bash calls -> expect host repeat-tool-reminder > 0",
+      "B: set repeatGuard.enabled=true,  run the same task          -> expect host repeat-tool-reminder === 0",
+      "then: node scripts/wsl/session-assert.cjs <ndjson> takeover " + opts.dshHome + "/sessions",
+      "assert TAKEOVER_BASELINE_HOST_REMINDER (off), TAKEOVER_HOST_REMINDER_SUPPRESSED (on), TAKEOVER_GATE_REMINDER_PRESENT",
+      "the OFF run is what proves the probe can see a host reminder at all",
+    ]);
+    skip("S6.TAKEOVER_AB", "dry-run: model not called");
+  } else {
+    // ---- A: 护栏关，宿主提醒应当出现（这是整段的地基，允许重试）-------------
+    // 基线为什么可以重试：A 段要建立的不是「接管的功劳」，而是「这个探针确实能看见
+    // 宿主提醒」这个前提。前提没建立起来属于**运行无效**（模型没按要求重复），
+    // 重跑一次重新取证是正当的；B 段则一次都不许重试，否则就是在挑结果。
+    const OFF_ATTEMPTS = 2;
+    let offHost = 0;
+    let offGate = 0;
+    let offSet = null;
+    let offAnalysis = null;
+    for (let attempt = 1; attempt <= OFF_ATTEMPTS && offHost === 0; attempt += 1) {
+      offSet = setGuard(false);
+      if (!offSet.payload) { fail("S6.GUARD_OFF", "could not set repeatGuard.enabled=false"); break; }
+      const tag = attempt === 1 ? "" : "-retry" + attempt;
+      const offNdjson = path.posix.join(artifacts, "takeover-off" + tag + ".ndjson");
+      const offErr = path.posix.join(artifacts, "takeover-off" + tag + ".err");
+      const offRun = runRemote(opts, "dsh --profile " + opts.profilePtc + " (guard OFF, attempt " + attempt + ")",
+        runBody(opts, opts.profilePtc, TAKEOVER_PROMPT, offNdjson, offErr, path.posix.join(artifacts, "work-takeover-off" + tag)),
+        { timeoutMs: opts.runTimeoutMs + 60000 });
+      const offExit = /RUN_EXIT (\d+)/.exec(offRun.stdout);
+      if (attempt === 1) passed("S6.TAKEOVER_OFF_EXIT", offExit && Number(offExit[1]) === 0, offExit ? "exit " + offExit[1] : "no exit marker");
+      offAnalysis = runRemote(opts, "assert guard-OFF session store", analyzeBody(opts, offNdjson, "takeover"));
+      const offStats = (offAnalysis.payload && offAnalysis.payload.stats) || {};
+      offHost = Number(offStats.hostReminders || 0);
+      offGate = Number(offStats.gateReminders || 0);
+      if (offHost > 0) break;
+      if (attempt < OFF_ATTEMPTS) console.log("  (baseline) attempt " + attempt + " produced no host reminder — retrying once");
+    }
+    if (offSet && offSet.payload) pass("S6.GUARD_OFF", "repeatGuard.enabled=false for the baseline run");
+
+    // ---- B: 护栏开，宿主提醒必须消失（不重试）-----------------------------
+    const onSet = setGuard(true);
+    if (!onSet.payload) fail("S6.GUARD_ON", "could not set repeatGuard.enabled=true");
+    else pass("S6.GUARD_ON", "repeatGuard.enabled=true for the takeover run");
+    const onNdjson = path.posix.join(artifacts, "takeover-on.ndjson");
+    const onErr = path.posix.join(artifacts, "takeover-on.err");
+    const onRun = runRemote(opts, "dsh --profile " + opts.profilePtc + " (guard ON)",
+      runBody(opts, opts.profilePtc, TAKEOVER_PROMPT, onNdjson, onErr, path.posix.join(artifacts, "work-takeover-on")),
+      { timeoutMs: opts.runTimeoutMs + 60000 });
+    const onExit = /RUN_EXIT (\d+)/.exec(onRun.stdout);
+    passed("S6.TAKEOVER_ON_EXIT", onExit && Number(onExit[1]) === 0, onExit ? "exit " + onExit[1] : "no exit marker");
+    const onAnalysis = runRemote(opts, "assert guard-ON session store", analyzeBody(opts, onNdjson, "takeover"));
+
+    const onStats = (onAnalysis.payload && onAnalysis.payload.stats) || {};
+    const onHost = Number(onStats.hostReminders || 0);
+    const onGate = Number(onStats.gateReminders || 0);
+
+    // 地基：关了护栏还看不到宿主提醒，说明这次运行根本没制造出「连续相同调用」，
+    // B 段的「0 条」就只是没触发，不能算接管生效。
+    passed("S6.TAKEOVER_BASELINE_HOST_REMINDER", offHost > 0,
+      offHost > 0
+        ? "guard OFF: host reminder seen " + offHost + " time(s), gate reminder " + offGate + " — the probe can observe a host reminder"
+        : "guard OFF: no host reminder in " + OFF_ATTEMPTS + " attempts — the runs never produced a real repeat, "
+          + "so part B proves nothing (the host fires only on CONSECUTIVE identical calls)");
+
+    passed("S6.TAKEOVER_HOST_REMINDER_SUPPRESSED", offHost > 0 && onHost === 0,
+      onHost === 0
+        ? "guard ON: host reminder dropped from " + offHost + " to 0"
+        : "guard ON: host reminder still present " + onHost + " time(s) — takeover did not run (ctx.on needs { prepend: true })");
+
+    passed("S6.TAKEOVER_GATE_REMINDER_PRESENT", onGate > 0,
+      onGate > 0 ? "guard ON: gate's own reminder preserved (" + onGate + ")" : "guard ON: gate's own reminder is gone — takeover suppressed too much");
+
+    if (onHost > 0) {
+      for (const check of (onAnalysis.payload && onAnalysis.payload.checks) || []) {
+        if (check.status === "FAIL") console.log("  (guard-ON note) " + check.id + ": " + check.detail);
+      }
+    }
+    notes.push("takeover A/B stats: off={host:" + offHost + ",gate:" + offGate + "} on={host:" + onHost + ",gate:" + onGate + "}");
   }
 
   return finish(opts, { tarball, artifacts: opts.dryRun ? null : artifacts });

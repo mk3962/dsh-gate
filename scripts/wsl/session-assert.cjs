@@ -26,6 +26,10 @@
  *   PTC_TAIL_SUPPRESSED         no active <gate-tail> while the surface is not folded
  * Native assertions (host tool-registry already exposes free tools):
  *   NATIVE_NO_LOADED_MESSAGE / NATIVE_NO_TAIL_MESSAGE / NATIVE_NO_TAG_TEXT
+ * Takeover assertions (mode "takeover", ticket 11): the host's repeat-tool-reminder must be
+ * suppressed while the gate's own guard still fires — only a real session can prove the
+ * listener order is right (unit tests use simulated listeners and miss it).
+ *   TAKEOVER_HOST_REMINDER_SUPPRESSED / TAKEOVER_GATE_REMINDER_PRESENT
  */
 "use strict";
 
@@ -282,6 +286,42 @@ function main() {
     add("PTC_TAIL_SUPPRESSED", tailSuppressed ? "PASS" : "FAIL",
       activeTail.length > 0 ? activeTail.length + " active <gate-tail> message(s) before any folding"
         : surface.folded ? "no <gate-tail>, but the surface was folded — self-heal path not exercised" : "no <gate-tail> before folding");
+  } else if (mode === "takeover") {
+    // 接管验收（票 11）：同一个会话里连续重复调用之后，宿主的 repeat-tool-reminder
+    // 必须被 gate 抑制到 0 条，而 gate 自己的提醒仍然要在场。
+    //
+    // 为什么要在这里测：单元测试用的是模拟监听器，宿主监听器的注册顺序一旦搞错，
+    // 单测全绿而真机双提醒（0.10.0 首轮就栽在这上面）。只有真机会话能证明顺序对。
+    //
+    // ⚠️ 「宿主提醒 0 条」本身**不能**当作通过的证据：宿主的判据只认连续相同调用，
+    // PTC 下 run_code 与内层 bash 交替落事件会把链重置，所以 0 条也可能是「压根没触发」。
+    // 只断言 0 条会得到一个永远为绿、却什么都证明不了的检查（首版就栽在这）。
+    // 因此先证明**运行有效**：gate 自己的护栏必须在本会话里真的响过；否则整次判 FAIL。
+    const userEvents = events.filter((event) => event && event.type === "user/message");
+    const hostReminders = userEvents.filter((event) => sourceKindOf(event) === "repeat-tool-reminder");
+    const gateReminders = userEvents.filter((event) => sourceKindOf(event) === "gate-repeat-guard");
+    stats.hostReminders = hostReminders.length;
+    stats.gateReminders = gateReminders.length;
+
+    // 前提：这次运行必须真的产生了「重复」这一事实，否则后面两条断言都是空转。
+    const fired = gateReminders.length > 0;
+    add("TAKEOVER_RUN_MEANINGFUL", fired ? "PASS" : "FAIL",
+      fired ? "the gate guard fired " + gateReminders.length + " time(s) in this session, so the repeats were real"
+        : "the gate guard never fired — the model did not actually repeat the same call, so this run proves nothing (re-run with a stricter prompt)");
+
+    // 主断言：给了「确实有重复」这个前提之后，宿主那一条必须一条都没有。
+    const suppressed = fired && hostReminders.length === 0;
+    add("TAKEOVER_HOST_REMINDER_SUPPRESSED", suppressed ? "PASS" : "FAIL",
+      suppressed
+        ? "gate guard fired " + gateReminders.length + " time(s) and zero repeat-tool-reminder reached the surface"
+        : !fired
+          ? "not judged: the run had no real repeat (see TAKEOVER_RUN_MEANINGFUL)"
+          : hostReminders.length + " repeat-tool-reminder message(s) reached the surface — the takeover did not run (check listener order: ctx.on needs { prepend: true })");
+
+    // 对照：gate 自己那条不许被误删。
+    add("TAKEOVER_GATE_REMINDER_PRESENT", gateReminders.length > 0 ? "PASS" : "FAIL",
+      gateReminders.length > 0 ? gateReminders.length + " gate-repeat-guard message(s) preserved"
+        : "no gate-repeat-guard message — the takeover must not suppress the gate's own reminder");
   } else {
     const userEvents = events.filter((event) => event && event.type === "user/message");
     const anyLoaded = userEvents.some((event) => sourceKindOf(event) === "gate-loaded");
