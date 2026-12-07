@@ -36,6 +36,8 @@ DeepSeek Harness 的工具闸门：按策略把工具分到三个层，决定哪
 
 字段全集与类型见 `gate.example.json` 与 `lib/policy-schema.js`；示例与空模板的顶层键由门禁强制一致（G90.10）。
 
+**默认值以服务端为准**：`lib/policy-schema.js` 的 `DEFAULT_REPEAT_GUARD` / `normalizeRepeatGuardConfig()` 是唯一真源，`gate.example.json` 与面板（`client/index.js`）里出现的内置默认只是同一份值的投影，**不得各自另立一套**（`repeatGuard` 的字段名与默认值由 `test/seams/s4-frontend-contract.test.mjs` 锁住）。改默认值先改服务端，再同步另两处。
+
 ## 架构（0.6.0）
 
 0.6.0 把原来混在 `lib/index.js` 与 `lib/server.js` 里的职责拆成六个模块，每个都能单独测试：

@@ -589,7 +589,7 @@ window.__ModuleLoader__.load({
         protected: [],
         skills: { takeover: true, off: [], imports: [] },
         mcp: { servers: {} },
-        repeatGuard: { enabled: true, windowSize: 10, threshold: 3, reminders: 1, previewChars: 400, exclusions: [] },
+        repeatGuard: { enabled: true, windowSize: 10, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] },
       });
 
       const state = {
@@ -1053,7 +1053,7 @@ window.__ModuleLoader__.load({
         if (!isObject(content.defaults)) content.defaults = {};
         if (!isObject(content.skills)) content.skills = { takeover: true, off: [], imports: [] };
         if (!isObject(content.catalog)) content.catalog = { groupByPlugin: true, maxDescriptionLength: 64 };
-        if (!isObject(content.repeatGuard)) content.repeatGuard = { enabled: true, windowSize: 10, threshold: 3, reminders: 1, previewChars: 400, exclusions: [] };
+        if (!isObject(content.repeatGuard)) content.repeatGuard = { enabled: true, windowSize: 10, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] };
         const snapshot = policySnapshot();
         if (snapshot.enabled !== undefined) content.enabled = snapshot.enabled === true;
         const capIds = Object.keys(snapshot.caps);
@@ -3129,13 +3129,13 @@ window.__ModuleLoader__.load({
           ]),
           h("div", { key: "grid", className: "dshg-form" }, [
             numeric("w", "windowSize", text("settings.window")),
-            numeric("t", "threshold", text("settings.threshold")),
-            numeric("r", "reminders", text("settings.reminders")),
-            numeric("p", "previewChars", text("settings.previewChars")),
+            numeric("t", "windowThreshold", text("settings.threshold")),
+            numeric("r", "maxRemindersPerEpisode", text("settings.reminders")),
+            numeric("p", "argumentsPreviewChars", text("settings.previewChars")),
           ]),
           h("label", { key: "ex", className: "dshg-field" }, [
             h("span", { key: "l", className: "dshg-hint" }, text("settings.exclusions")),
-            h("input", { key: "i", className: "dshg-input", "aria-label": text("settings.exclusions"), value: String(view.exclusionText === undefined ? listOf(guard.exclusions).join(", ") : view.exclusionText), onChange: (event) => props.actions.setExclusionsText(event.target.value) }),
+            h("input", { key: "i", className: "dshg-input", "aria-label": text("settings.exclusions"), value: String(view.exclusionText === undefined ? listOf(guard.exclude).join(", ") : view.exclusionText), onChange: (event) => props.actions.setExclusionsText(event.target.value) }),
           ]),
           button("saveGuard", text("save"), () => props.actions.saveGuard(), { primary: true, disabled: props.draft.guardrailDirty !== true }),
           h("div", { key: "catalog", className: "dshg-col dshg-section" }, [
@@ -3578,7 +3578,7 @@ window.__ModuleLoader__.load({
             const text = String(raw === undefined || raw === null ? "" : raw);
             applyView({ exclusionText: text });
             const list = text.split(",").map((item) => item.trim()).filter((item) => item.length > 0);
-            draftStore.stage(draftStore.keys.guard("exclusions"), list, "护栏 exclusions");
+            draftStore.stage(draftStore.keys.guard("exclude"), list, "护栏 exclude");
           },
           stageGuard: (field, value) => draftStore.stage(draftStore.keys.guard(field), value, "护栏 " + field),
           stageSignature: (enabled, toolsText) => {
@@ -3977,7 +3977,7 @@ window.__ModuleLoader__.load({
           argsPreview: parseArgs(view.mcpDraft.args),
           jsonParsed: parseText(view.jsonText),
           jsonDiff: model && view.jsonDirty === true && parseText(view.jsonText).ok ? projection.diffPolicies(policyContent, parseText(view.jsonText).value) : null,
-          guard: Object.assign({ enabled: true, windowSize: 10, threshold: 3, reminders: 1, previewChars: 400, exclusions: [] }, isObject(policyContent.repeatGuard) ? policyContent.repeatGuard : {}, draftSnapshot.guardrail),
+          guard: Object.assign({ enabled: true, windowSize: 10, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] }, isObject(policyContent.repeatGuard) ? policyContent.repeatGuard : {}, draftSnapshot.guardrail),
           catalog: Object.assign({ groupByPlugin: true, maxDescriptionLength: 64, skillGroups: false }, isObject(policyContent.catalog) ? policyContent.catalog : {}, draftSnapshot.catalog),
           autoRefresh: { enabled: view.autoInterval !== 0, interval: view.autoInterval === 0 ? 30 : view.autoInterval },
           autoDecision: runtime.autoRefreshDecision({ enabled: view.autoInterval !== 0, intervalMs: view.autoInterval === 0 ? 30 : view.autoInterval, dirtyCount: summary.total, writing: snapshot.writingActive, visible: true }),

@@ -32,6 +32,7 @@ import {
   deepDiff,
 } from "./s4-frontend-harness.mjs";
 import { applyMutations } from "./mutation.mjs";
+import { normalizeRepeatGuardConfig } from "../../lib/guardrail.js";
 
 const clientSource = () => fs.readFileSync(CLIENT_PATH, "utf8");
 
@@ -286,6 +287,42 @@ test("S4 · 模板比对器本身可靠：同值 0 差异，改一个值 1 条�
   assert.equal(compared.differences[0].path, "defaults.capability");
   assert.deepEqual([compared.differences[0].left, compared.differences[0].right], [2, 0]);
   assert.deepEqual(deepDiff({ a: 1 }, { a: 1 }), []);
+});
+
+/* ── 6.x 护栏字段名锁：client 内置默认必须用服务端实名（票 10） ────────── */
+
+test("S4 · client 内置 repeatGuard 默认只用服务端实名（退役字段名一出现即红）", () => {
+  // 服务端的唯一真源：lib/guardrail.js 的 normalizeRepeatGuardConfig 产出哪些键。
+  const serverKeys = Object.keys(normalizeRepeatGuardConfig({ enabled: true })).sort();
+  assert.deepEqual(serverKeys, ["argumentsPreviewChars", "enabled", "exclude", "maxRemindersPerEpisode", "windowSize", "windowThreshold"]);
+  // client 里所有内置的 repeatGuard 字面量（面板视图默认 + 空策略 + 转换兜底）都必须用同一套键。
+  const source = clientSource();
+  // 三处内置默认（面板视图 / 空策略 / 转换兜底）都以 enabled + windowSize 打头，按这个形状定位。
+  const literal = /\{\s*enabled: (?:true|false), windowSize: \d+,[^}]*\}/g;
+  const found = [...source.matchAll(literal)];
+  assert.ok(found.length >= 3, "client 至少三处内置 repeatGuard 字面量（实际 " + found.length + "）");
+  const retired = ["threshold", "reminders", "previewChars", "exclusions"];
+  for (const match of found) {
+    const keys = [...match[0].matchAll(/([A-Za-z][A-Za-z0-9]*):/g)].map((row) => row[1]);
+    for (const key of Object.keys(Object.fromEntries(keys.map((k) => [k, 1])))) {
+      assert.equal(serverKeys.includes(key), true, "client 内置 repeatGuard 出现服务端不认的键「" + key + "」：" + match[0]);
+      assert.equal(retired.includes(key), false, "退役字段名「" + key + "」不得再出现在 client 内置默认里");
+    }
+    assert.deepEqual([...new Set(keys)].sort(), serverKeys, "内置默认的键集必须与服务端实名逐一相同：" + match[0]);
+  }
+  // 这里锁的是静态源码文本，改回退役名必然命中上面的断言（不依赖运行时是否走到）。
+});
+
+test("S4 · client 护栏表单的字段名与草稿键 = 服务端实名", () => {
+  const source = clientSource();
+  for (const key of ["windowThreshold", "maxRemindersPerEpisode", "argumentsPreviewChars", "exclude"]) {
+    assert.ok(source.includes('"' + key + '"'), "client 护栏表单缺少服务端实名「" + key + "」");
+  }
+  assert.ok(source.includes('keys.guard("exclude")'), "排除名单的草稿键必须是 exclude（服务端实名）");
+  assert.equal(source.includes('keys.guard("exclusions")'), false, "不得再用退役名 exclusions 作为草稿键");
+  assert.equal(source.includes('numeric("t", "threshold"'), false, "阈值输入不得再绑退役名 threshold");
+  assert.equal(source.includes('numeric("r", "reminders"'), false, "提醒数输入不得再绑退役名 reminders");
+  assert.equal(source.includes('numeric("p", "previewChars"'), false, "预览字符输入不得再绑退役名 previewChars");
 });
 
 /* ── 7. 删分支必红：反向契约的故障注入 ─────────────────────────────────── */
