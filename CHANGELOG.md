@@ -2,6 +2,63 @@
 
 本项目遵循语义化版本；0.6.0 是「全量缺陷整改 + 架构深化」的收口版本。
 
+## [0.10.2] — 2026-12-07
+
+补丁版本，只补 `.gitattributes` 的 Windows 脚本族规则。对外行为、策略格式、宿主兼容区间均不变。
+
+### 一、修复：0.10.1 的 eol 规则漏了批处理与 psm1，导致 CI 部署契约用例失败
+
+**现象**：0.10.1 打 tag 后，Release 工作流的「发版前测试」失败，唯一红项是：
+
+    FAIL  test/seams/s5-deploy-contract.test.mjs   断言 25
+           ℹ fail 1
+    文件: 执行 47 / 通过 46 / 失败 1
+
+本地同 commit 跑 `npm test` 是 47/47 全绿——典型的「本地绿、CI 红」。
+
+**根因**：0.10.1 的 `.gitattributes` 只写了 `*.ps1 text eol=crlf`，漏了 `*.psm1`、`*.cmd`、`*.bat`。于是 CI 检出后：
+
+| 文件 | 0.10.1 检出结果 | 用例要求 |
+|---|---|---|
+| `scripts/activate.cmd` | LF（被 `* text=auto eol=lf` 捕获） | **全 CRLF**（G86） |
+| `scripts/rollback.cmd` | LF | **全 CRLF**（G86） |
+| `scripts/dsh-gate-deploy.psm1` | LF | 与 ps1 同族 |
+
+`s5-deploy-contract.test.mjs` 的 G86 断言「批处理全 CRLF」，检出成 LF 后必红。本地之所以是绿的，是因为开发者工作区的 `.cmd` 文件本来就带着 CRLF——**工作区状态掩盖了规则缺口**，这和 0.10.1 修的原始问题（CI 行尾漂移）是同一类盲区。
+
+### 二、修法
+
+`.gitattributes` 的 Windows 脚本族补齐为四类：
+
+    *.ps1  text eol=crlf
+    *.psm1 text eol=crlf
+    *.cmd  text eol=crlf
+    *.bat  text eol=crlf
+
+### 三、验证方式：不靠推断，做一次全新检出
+
+规则是否生效不能用「工作区看起来对」来证明，所以本轮在临时目录做了 **clone → 直接量字节**的复核：
+
+| 文件 | 全新检出后 | 结论 |
+|---|---|---|
+| `scripts/activate.cmd` | 573 B，16 行 CRLF，16 个 LF 换行 | ✅ 全 CRLF |
+| `scripts/install.ps1` | CRLF | ✅ |
+| `lib/search-alias.js` | 763 B，**0 个 CRLF** | ✅ 纯 LF（0.10.1 的核心目标） |
+| `package.json` | 7672 B，0 个 CRLF | ✅ 纯 LF |
+
+并且**在这个全新检出上直接跑门禁**：`npm run check` 18/18、`npm test` 47/47，全绿。这等于在本地复现了 CI 的检出条件，把「本地绿、CI 红」的差距提前消掉。
+
+### 四、版本锚点
+
+`package.json` / `scripts/test-suites.mjs`（BASELINE_VERSION）/ `client/index.js`（PANEL_VERSION 与测试钩子）/ `test/compat-range.test.mjs` / `test/seams/s4-frontend-v2.test.mjs` / `docs/ARCHITECTURE.md` 同步为 `0.10.2`。
+
+### 五、兼容性
+
+- **宿主兼容区间不变**：仍是只支持 DSH `0.2.3-alpha.4` 的单一基线。
+- **`gate.json` 不需迁移**：v3 schema 不变。
+- **回滚**：退回 0.10.0 或 0.10.1 均可，差异只在打包行尾。
+- 0.10.1 的 Release 资产**不要用**（行尾仍漂移，且其 CI 已红）；请以 **0.10.2** 为准。
+
 ## [0.10.1] — 2026-12-07
 
 补丁版本，只修发布链路，不改任何对外行为、策略格式与宿主兼容区间。
