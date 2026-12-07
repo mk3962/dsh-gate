@@ -1,17 +1,17 @@
-﻿# release-v0.10.0.ps1 — 发布 dsh-gate v0.10.0（单条命令绕开代理，不改全局 gitconfig）
+﻿# release-v0.10.1.ps1 — 发布 dsh-gate v0.10.1（单条命令绕开代理，不改全局 gitconfig）
 #
 # 用法：
-#   powershell -ExecutionPolicy Bypass -File scripts\release-v0.10.0.ps1 -DryRun   # 只检查不推送
-#   powershell -ExecutionPolicy Bypass -File scripts\release-v0.10.0.ps1           # 真推（不可逆）
+#   powershell -ExecutionPolicy Bypass -File scripts\release-v0.10.1.ps1 -DryRun   # 只检查不推送
+#   powershell -ExecutionPolicy Bypass -File scripts\release-v0.10.1.ps1           # 真推（不可逆）
 #
 # 回滚：
-#   git push origin :refs/tags/v0.10.0          # 删远端 tag（Release 随之失效）
+#   git push origin :refs/tags/v0.10.1          # 删远端 tag（Release 随之失效）
 #   远端 main 回退需另开审批，不在本脚本内。
 param([switch]$DryRun)
 
 $ErrorActionPreference = "Stop"
 $ProxyBypass = "http://127.0.0.1:7897"
-$Tag = "v0.10.0"
+$Tag = "v0.10.1"
 $Src = "integration/dsh-gate-0.10.0"
 
 function Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -31,7 +31,7 @@ Ok "no uncommitted changes"
 
 Step "2/7 version anchors"
 $pkg = node -p "require('./package.json').version"
-if ($pkg -ne "0.10.0") { Die "package.json version is $pkg, expected 0.10.0" }
+if ($pkg -ne "0.10.1") { Die "package.json version is $pkg, expected 0.10.1" }
 if ($Tag -ne "v$pkg") { Die "tag/version mismatch" }
 Ok "package.json=$pkg tag=$Tag"
 
