@@ -7,6 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import vm from "node:vm";
 
 import {
   CLIENT_PATH,
@@ -291,34 +292,55 @@ test("S4 · 模板比对器本身可靠：同值 0 差异，改一个值 1 条�
 
 /* ── 6.x 护栏字段名锁：client 内置默认必须用服务端实名（票 10） ────────── */
 
-test("S4 · client 内置 repeatGuard 默认只用服务端实名（退役字段名一出现即红）", () => {
-  // 服务端的唯一真源：lib/guardrail.js 的 normalizeRepeatGuardConfig 产出哪些键。
-  const serverKeys = Object.keys(normalizeRepeatGuardConfig({ enabled: true })).sort();
-  assert.deepEqual(serverKeys, ["argumentsPreviewChars", "enabled", "exclude", "maxRemindersPerEpisode", "windowSize", "windowThreshold"]);
-  // client 里所有内置的 repeatGuard 字面量（面板视图默认 + 空策略 + 转换兜底）都必须用同一套键。
-  const source = clientSource();
-  // 三处内置默认（面板视图 / 空策略 / 转换兜底）都以 enabled + windowSize 打头，按这个形状定位。
-  const literal = /\{\s*enabled: (?:true|false), windowSize: \d+,[^}]*\}/g;
-  const found = [...source.matchAll(literal)];
-  assert.ok(found.length >= 3, "client 至少三处内置 repeatGuard 字面量（实际 " + found.length + "）");
-  const retired = ["threshold", "reminders", "previewChars", "exclusions"];
-  for (const match of found) {
-    const keys = [...match[0].matchAll(/([A-Za-z][A-Za-z0-9]*):/g)].map((row) => row[1]);
-    for (const key of Object.keys(Object.fromEntries(keys.map((k) => [k, 1])))) {
-      assert.equal(serverKeys.includes(key), true, "client 内置 repeatGuard 出现服务端不认的键「" + key + "」：" + match[0]);
-      assert.equal(retired.includes(key), false, "退役字段名「" + key + "」不得再出现在 client 内置默认里");
-    }
-    assert.deepEqual([...new Set(keys)].sort(), serverKeys, "内置默认的键集必须与服务端实名逐一相同：" + match[0]);
-    // 值也必须跟服务端 fallback 走：护栏默认**关**（两套监听器同时挂会双提醒），
-    // windowSize 默认 20（历史遗留的 10 是另一套默认，改它等于悄悄收紧窗口）。
-    assert.equal(/\benabled: false\b/.test(match[0]), true, "client 内置默认的 enabled 必须为 false（与服务端 fallback 一致）：" + match[0]);
-    assert.equal(/\bwindowSize: 20\b/.test(match[0]), true, "client 内置默认的 windowSize 必须为 20（服务端 fallback）：" + match[0]);
+/**
+ * 从 client 源码里把三处内置 repeatGuard 默认对象**求值成真对象**（不是正则比字面量）。
+ *
+ * 三处：`emptyPolicy()` 的空策略、`toPolicy()` 的兜底、面板视图的 `guard: Object.assign(...)`。
+ * 用 vm 求值而不是逐字段断言，是为了能对整份对象做 deepEqual —— 漏一个字段就直接红。
+ */
+function clientRepeatGuardDefaults(source) {
+  const sandbox = { TIER_OFF: 0, TIER_RESIDENT: 1, TIER_ONDEMAND: 2 };
+  const context = vm.createContext(sandbox);
+  const grab = (pattern, label) => {
+    const match = pattern.exec(source);
+    assert.ok(match !== null, "client 里找不到 " + label + " 的内置 repeatGuard 默认");
+    return JSON.parse(JSON.stringify(vm.runInContext("(" + match[1] + ")", context, { timeout: 1000 })));
+  };
+  return {
+    // emptyPolicy：repeatGuard: { ... }
+    emptyPolicy: grab(/repeatGuard:\s*(\{[^}]*\})/, "emptyPolicy"),
+    // toPolicy 兜底：content.repeatGuard = { ... }
+    toPolicy: grab(/if \(!isObject\(content\.repeatGuard\)\) content\.repeatGuard = (\{[^}]*\});/, "toPolicy"),
+    // 面板视图：Object.assign({ ... }, ...)
+    panelView: grab(/guard: Object\.assign\((\{[^}]*\}),/, "panelView"),
+  };
+}
+
+test("S4 · client 三处内置 repeatGuard 默认整体等于服务端 fallback（漏字段/错值即红）", () => {
+  // 服务端权威值：normalizeRepeatGuardConfig({}) 就是「用户什么都没配」时真正生效的那份。
+  const server = normalizeRepeatGuardConfig({});
+  assert.deepEqual(server, {
+    enabled: false,
+    windowSize: 20,
+    windowThreshold: 3,
+    maxRemindersPerEpisode: 2,
+    // exclude 语义是「默认五项恒在 + 用户追加」：内置默认必须是这五项本身，
+    // 空数组会让面板初值显示成「无排除项」，与服务端实际生效值不符。
+    exclude: ["wait_agent", "todo_write", "list_agents", "job_list", "team_task_list"],
+    argumentsPreviewChars: 500,
+  }, "服务端 fallback 自身的取值（本断言的独立真源，不由 client 推出）");
+
+  const defaults = clientRepeatGuardDefaults(clientSource());
+  for (const [where, value] of Object.entries(defaults)) {
+    // 整份 deepEqual：少一个键、多一个键、任一值不同都会红，不必逐字段维护。
+    assert.deepEqual(value, server, "client「" + where + "」的内置 repeatGuard 默认必须与服务端 fallback 逐字段相同");
   }
-  // 值也要对着服务端的真实产出比一遍，避免「两边都写死同一个错值」式的假绿。
-  const serverFallback = normalizeRepeatGuardConfig(undefined);
-  assert.equal(serverFallback.enabled, false, "服务端 repeatGuard 默认必须是关的（0.5.3 以来的设计）");
-  assert.equal(serverFallback.windowSize, 20, "服务端 windowSize 默认 20");
-  // 这里锁的是静态源码文本，改回退役名必然命中上面的断言（不依赖运行时是否走到）。
+  // 退役字段名单独再锁一次，报错信息比 deepEqual 的差异表更直白。
+  for (const where of Object.keys(defaults)) {
+    for (const retiredName of ["threshold", "reminders", "previewChars", "exclusions"]) {
+      assert.equal(Object.hasOwn(defaults[where], retiredName), false, "client「" + where + "」仍含退役字段名 " + retiredName);
+    }
+  }
 });
 
 test("S4 · client 护栏表单的字段名与草稿键 = 服务端实名", () => {
