@@ -476,6 +476,16 @@ export function panelFixtures() {
     protected: [],
     skills: { takeover: true, off: [], imports: [] },
     mcp: { servers: {} },
+    // 服务端返回的策略**总是带 repeatGuard 段**（空模板也有）：fixture 缺它会让面板回退到
+    // client 内置默认，于是「初值必须来自服务端」的断言其实测不到服务端。补上这一段。
+    repeatGuard: {
+      enabled: true,
+      windowSize: 10,
+      windowThreshold: 3,
+      maxRemindersPerEpisode: 1,
+      argumentsPreviewChars: 400,
+      exclude: [],
+    },
   };
   const capabilityRows = [
     { id: "native:read", kind: "native", label: "读取", tier: 1, via: "native", confidence: "high", sourceKind: "host", origin: "host", tags: [], reasons: ["native"], upstreamHidden: false, skills: [], deviations: [] },

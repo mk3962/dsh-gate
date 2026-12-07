@@ -36,6 +36,10 @@ DeepSeek Harness 的工具闸门：按策略把工具分到三个层，决定哪
 
 字段全集与类型见 `gate.example.json` 与 `lib/policy-schema.js`；示例与空模板的顶层键由门禁强制一致（G90.10）。
 
+**默认值以服务端为准**：`lib/policy-schema.js` 的 `DEFAULT_REPEAT_GUARD` / `normalizeRepeatGuardConfig()` 是唯一真源，`gate.example.json` 与面板（`client/index.js`）里出现的内置默认只是同一份值的投影，**不得各自另立一套**（`repeatGuard` 的字段名与默认值由 `test/seams/s4-frontend-contract.test.mjs` 锁住）。改默认值先改服务端，再同步另两处。
+
+**护栏默认是关的**：`repeatGuard.enabled` 缺省即 `false`，`gate.example.json` 里也是 `false` —— 照示例配置开箱拿到的是一条**关着的**重复调用护栏。要用得自己开到 `true`；打开前请先确认宿主的 `repeat-tool-reminder` 不会再重复下发（0.10.0 起 gate 已在下游折返处接管这条提醒，详见 `CHANGELOG.md`）。
+
 ## 架构（0.6.0）
 
 0.6.0 把原来混在 `lib/index.js` 与 `lib/server.js` 里的职责拆成六个模块，每个都能单独测试：
@@ -91,6 +95,9 @@ DeepSeek Harness 的工具闸门：按策略把工具分到三个层，决定哪
 
 ## 兼容与升级
 
+- **0.10.0 是破坏性收窄**：只支持宿主 DSH `0.2.3-alpha.4` 这一条基线，兼容区间下限一次性抬到 alpha.4，不保留旧区间、不保留 `||` 双区间、不提供降级安装路径。**`0.2.2-rc.5` 及更早宿主安装 0.10.0 会被插件闸门拒绝**（拒绝依据是 `peerDependencies["@deepseek-ai/dsh-tools"]` 的区间，不是 `package.json` 里嵌套的 `dsh.engines.dsh`——后者宿主不读，详见 `CHANGELOG.md` 的机制更正），这是预期行为，不视为缺陷。旧宿主请留在 0.9.x。
+- `engines.node` 同步收到 `^24.22.3 || >=26.13.1`（与宿主一致）；不满足时**安装期**即失败，不会出现「装得上但宿主拒绝启动」。
+- **升级到 0.10.0 之前**先确认宿主已是 `0.2.3-alpha.4`：宿主不匹配时失败点在安装期，不在运行期表现为功能缺失。
 - 0.5.x 的 `gate.json` 可直接升级：v2 → v3 的迁移由 `lib/migrate.js` 完成，`repeatGuard` 等段不会丢。
 - 0.6.0 起 `npm test` 不再依赖手写长链；新增测试文件只要放进 `test/` 或 `test/seams/` 就会自动执行（注册表遗漏会被门禁 G90.5 抓到）。
 - 卸载不删用户策略文件；重装会复用原文件。

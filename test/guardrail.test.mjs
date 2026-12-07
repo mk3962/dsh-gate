@@ -411,4 +411,119 @@ const ENABLED = { enabled: true };
   ok("持久化：mergePolicyFile / normalizeV3Policy / resolvePolicy 三处都保住 repeatGuard 并能挂载（M4）");
 }
 
+// ── 11. 接管宿主重复提醒（票 10 · 路径 A）：开关打开时只留 gate 那一条 ─────────
+{
+  /**
+   * 宿主重复提醒的条目形状（真实宿主：`source: { kind: 'repeat-tool-reminder' }`）。
+   * 宿主把它 prepend 到 downstream.additionalContexts —— 与 gate 自己的提醒同通道同数组。
+   * 用例只构造「下游折返时已经带着这条」这一事实，不关心宿主内部判据。
+   */
+  const HOST_KIND = "repeat-tool-reminder";
+  const hostReminder = (tag) => ({
+    role: "user",
+    source: { kind: HOST_KIND, form: "notice" },
+    content: [{ type: "text", text: "host reminder " + tag }],
+  });
+  /** 在 gate 内侧挂一个「宿主注入者」：委派后把自己的提醒折到下游决策上。 */
+  const mountHostInjector = (rig, entryOf, kindOfDecision) => {
+    rig.host.rootCtx.on("tools/post-execute", async (exec, result, next) => {
+      const downstream = await next();
+      const base = kindOfDecision === undefined ? downstream : { ...downstream, ...kindOfDecision };
+      const prior = Array.isArray(base && base.additionalContexts) ? base.additionalContexts : [];
+      return { ...base, additionalContexts: [...entryOf(), ...prior] };
+    });
+  };
+  const kindsOf = (decision) => (Array.isArray(decision && decision.additionalContexts)
+    ? decision.additionalContexts.map((message) => (message && message.source ? message.source.kind : undefined))
+    : []);
+
+  // 1) 双提醒：gate 与宿主各一条同类提醒 ⇒ 最终只下发一条，且保留的是 gate 自己的那条。
+  {
+    const rig = makeRig(ENABLED);
+    mountHostInjector(rig, () => [hostReminder("dup")]);
+    const args = { command: "git status" };
+    await rig.run("pwsh", args);
+    await rig.run("pwsh", args);
+    const third = await rig.run("pwsh", args);
+    assert.ok(third.notice !== undefined, "gate 自己的提醒必须仍然下发");
+    assert.equal(kindsOf(third.decision).filter((kind) => kind === REPEAT_GUARD_KIND).length, 1, "gate 提醒恰好一条");
+    assert.equal(kindsOf(third.decision).includes(HOST_KIND), false, "宿主重复提醒必须被抑制（否则就是双提醒）");
+    assert.equal(third.decision.additionalContexts.length, 1, "最终只下发一条提醒，实际：" + JSON.stringify(kindsOf(third.decision)));
+    rig.dispose();
+  }
+
+  // 2) 开关关闭：downstream 原样透传，宿主提醒仍在（且热生效，不用重挂）。
+  {
+    const rig = makeRig(undefined);
+    mountHostInjector(rig, () => [hostReminder("keep")]);
+    const off = await rig.run("pwsh", { command: "ls" });
+    assert.deepEqual(kindsOf(off.decision), [HOST_KIND], "关闭时宿主提醒原样下发");
+    assert.equal(textOf(off.decision.additionalContexts[0]), "host reminder keep", "关闭时条目内容一字不改");
+    // 就地打开再跑：同一条宿主提醒必须当场被抑制（C38：不重挂）。
+    rig.policy.repeatGuard = { ...rig.policy.repeatGuard, enabled: true };
+    const on = await rig.run("pwsh", { command: "ls" });
+    assert.deepEqual(kindsOf(on.decision), [], "就地打开后同一条宿主提醒立刻被抑制");
+    // 再关回去：立刻恢复透传。
+    rig.policy.repeatGuard = { ...rig.policy.repeatGuard, enabled: false };
+    const back = await rig.run("pwsh", { command: "ls" });
+    assert.deepEqual(kindsOf(back.decision), [HOST_KIND], "关回去后立刻恢复透传（热生效）");
+    rig.dispose();
+  }
+
+  // 3) kind 认不出：fail-open 原样放行，条目数与内容都不变。
+  {
+    const rig = makeRig(ENABLED);
+    const unknown = { role: "user", source: { kind: "repeat-tool-reminder-v2" }, content: [{ type: "text", text: "future reminder" }] };
+    mountHostInjector(rig, () => [unknown]);
+    const first = await rig.run("pwsh", { command: "ls" });
+    assert.deepEqual(kindsOf(first.decision), ["repeat-tool-reminder-v2"], "认不出的 kind 必须原样放行（宁可双提醒，不可静默吞掉）");
+    assert.equal(textOf(first.decision.additionalContexts[0]), "future reminder", "内容一字不改");
+    // 形状不符（没有 source）：同样放行。
+    const noSource = { role: "user", content: [{ type: "text", text: "no source" }] };
+    rig.host.rootCtx.on("tools/post-execute", async (exec, result, next) => {
+      const downstream = await next();
+      return { ...downstream, additionalContexts: [noSource, ...(downstream.additionalContexts || [])] };
+    });
+    const second = await rig.run("pwsh", { command: "ls" });
+    assert.equal(second.decision.additionalContexts.length, 2, "形状不符的条目也必须放行");
+    rig.dispose();
+  }
+
+  // 4) 位置无关：宿主条目在数组中间，前后都有别的条目 ⇒ 只删它，其余顺序内容不变。
+  {
+    const rig = makeRig(ENABLED);
+    const otherA = { role: "user", source: { kind: "other-plugin-a" }, content: [{ type: "text", text: "A" }] };
+    const otherB = { role: "user", source: { kind: "other-plugin-b" }, content: [{ type: "text", text: "B" }] };
+    mountHostInjector(rig, () => [otherA, hostReminder("middle"), otherB]);
+    const accept = await rig.run("pwsh", { command: "ls" });
+    assert.deepEqual(kindsOf(accept.decision), ["other-plugin-a", "other-plugin-b"], "只删中间那条宿主提醒");
+    assert.deepEqual(accept.decision.additionalContexts.map(textOf), ["A", "B"], "其余条目顺序与内容不变");
+    rig.dispose();
+    // 另一种决策变体（block）同样要过滤：漏一处就是双提醒。
+    const blocking = makeRig(ENABLED);
+    mountHostInjector(blocking, () => [otherA, hostReminder("blocked"), otherB], { kind: "block", reason: "nope" });
+    const blocked = await blocking.run("pwsh", { command: "ls" });
+    assert.equal(blocked.decision.kind, "block", "下游 block 决策原样保留");
+    assert.deepEqual(kindsOf(blocked.decision), ["other-plugin-a", "other-plugin-b"], "block 变体也要过滤宿主提醒");
+    assert.equal(blocked.decision.reason, "nope", "block 决策的其它字段不被改写");
+    blocking.dispose();
+  }
+
+  // 5) 能力探测只探一次：热路径不重复探测（成功/失败都缓存）。
+  {
+    const { contextSurfaceProbeCount } = await import("../lib/host-adapter.js");
+    const rig = makeRig(ENABLED);
+    mountHostInjector(rig, () => [hostReminder("probe")]);
+    for (let index = 0; index < 4; index += 1) await rig.run("pwsh", { command: "ls" });
+    // 前面四个场景已经各跑过多次事件：探测必须早已发生且只发生一次（缓存命中，不随事件增长）。
+    assert.equal(contextSurfaceProbeCount(), 1, "整进程只探测一次（实际 " + contextSurfaceProbeCount() + " 次）");
+    const settled = contextSurfaceProbeCount();
+    for (let index = 0; index < 4; index += 1) await rig.run("pwsh", { command: "ls" });
+    assert.equal(contextSurfaceProbeCount(), settled, "热路径不得重复探测（次数不随事件增长）");
+    rig.dispose();
+  }
+
+  ok("接管宿主重复提醒：双提醒只留 gate 一条、开关热生效、认不出 fail-open、位置无关、探测只一次");
+}
+
 console.log("\n全部通过 (" + passed + ")");
