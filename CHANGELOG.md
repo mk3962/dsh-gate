@@ -2,6 +2,60 @@
 
 本项目遵循语义化版本；0.6.0 是「全量缺陷整改 + 架构深化」的收口版本。
 
+## [0.10.1] — 2026-12-07
+
+补丁版本，只修发布链路，不改任何对外行为、策略格式与宿主兼容区间。
+
+### 一、修复：CI 打包行尾漂移，Release 资产的 SHA256 无法校验
+
+**现象**：从 Releases 下载的 `dsh-gate-0.10.0.tgz` 是 358908 B，而本地同一 commit `npm pack` 出来是 359757 B，差 849 B。逐文件比对（55 个文件逐个算 SHA256）发现**每一个文本文件都比本地大**，例如 `lib/search-alias.js`：
+
+| 来源 | 字节 | 行尾 |
+|---|---|---|
+| CI 产物（Release 资产） | 780 | CRLF 17 行 |
+| 本地 `npm pack` | 763 | LF 17 行 |
+
+**根因**：仓库缺 `.gitattributes`。CI 跑在 `windows-latest`，`actions/checkout@v4` 默认 `core.autocrlf=true`，把检出的工作区文件转成 CRLF，随后 `npm pack` 打进去的就是 CRLF 版本。同一 commit 在两个地方打出的包因此不同。
+
+**影响范围**：
+- 按哈希校验安装包的人**必然失败**——文档里让人「比对 SHA256」这一步形同虚设。
+- 同一 commit 无法复现同一份资产，发布可复现性不成立。
+- **功能本身不受影响**：CRLF 的 JS 同样能正常执行，所以这个问题此前一直没有暴露出来。
+
+**历史**：这不是 0.10.0 引入的。已实测下载 `v0.9.0` 资产，`lib/search-alias.js` 同样是 780 B / 17 行 CRLF。属长期存在、此前未被比对发现的问题。
+
+**修法**：新增 `.gitattributes`——
+- `* text=auto eol=lf`：所有文本文件在检出时强制 LF；
+- `*.ps1 text eol=crlf`：PowerShell 脚本保持 CRLF（Windows PowerShell 5.1 兼容要求，与 G90.3 的 BOM 检查配套）；
+- `*.png` / `*.jpg` / `*.ico` / `*.tgz` 标为 `binary`，不参与行尾转换。
+
+**验证**：加规则后执行 `git add --renormalize .`，`git status` 显示只有 `.gitattributes` 一个新增文件——说明**仓库内文件本来就全是 LF**，问题只出在 CI 检出环节，`gitattributes` 从源头堵住。0.10.1 起 Release 资产应与本地打包逐字节一致。
+
+### 二、版本锚点全量同步（0.10.1）
+
+同一改动内全部更新，避免出现「包已 0.10.1、面板仍显示 0.10.0」的分裂：
+
+- `package.json` → `"version": "0.10.1"`
+- `scripts/test-suites.mjs` → `BASELINE_VERSION`（门禁 G90.1 校验两者相等）
+- `client/index.js` → `PANEL_VERSION` 与测试钩子里的 `testHook.version` / `constants.PANEL_VERSION`
+- `test/compat-range.test.mjs` → `VERSION` 常量
+- `test/seams/s4-frontend-v2.test.mjs` → 面板版本断言
+- `docs/ARCHITECTURE.md` → 标题与模块清单的版本标注
+
+### 三、兼容性
+
+- **宿主兼容区间不变**：仍是只支持 DSH `0.2.3-alpha.4` 的单一基线（`dsh.engines.dsh` 与 `peerDependencies["@deepseek-ai/dsh-tools"]` 均为 `>=0.2.3-alpha.4`）。0.10.0 的破坏性收窄照旧适用，旧宿主仍应留在 0.9.x。
+- **`gate.json` 不需迁移**：仍是 v3 schema，0.10.0 的策略文件可直接用。
+- **回滚**：退回 0.10.0 即可，二者对外行为一致，差异只在发布链路。
+
+### 四、附带说明：0.10.0 的接管实现要点
+
+0.10.0 起 gate 接管宿主 `repeat-tool-reminder`，因此可以删除 profile 的 `cordis.patch.yml` 里 `- id: repeat-tool-reminder / disabled: true` 这段配置债。有一个实现细节值得记下来，因为它曾经让 0.10.0 的首版在真机上失效：
+
+`tools/post-execute` 的监听器是**洋葱模型**——**先注册的在外层、最后返回**。宿主插件在 `dsh-base` 里先加载，所以它在外层；gate 若按默认顺序注册就在内层，会**先返回**，此时宿主的提醒条目还没被创建，过滤拿到的是空数组，真机表现就是双提醒。修法是 `ctx.on(..., { prepend: true })` 让 gate 排到最外层。
+
+单元测试用模拟监听器时，宿主 injector 若挂在 gate **之后**，顺序与真实加载序正好相反，这个缺陷就测不出来。0.10.1 的 WSL 验收脚本改用 **A/B 对照**堵住这类假绿：关掉护栏时宿主提醒**必须出现**（证明场景有效），打开时**必须消失**（证明接管生效），只看「0 条」不成立。
+
 ## [0.10.0] — 2026-12-06
 
 0.10.0 是**破坏性变更（Breaking Change）**版本：dsh-gate 收敛为**只支持 DSH `0.2.3-alpha.4` 的单一基线宿主**，宿主兼容区间下限一次性抬到 alpha.4，不保留旧区间、不保留 `||` 双区间、不提供降级安装路径；同时把四处版本锚点全量同步为 `0.10.0`，避免出现「包已升级、面板仍显示旧版本」的分裂状态。

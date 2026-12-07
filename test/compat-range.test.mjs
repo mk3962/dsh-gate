@@ -20,7 +20,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 const TARGET = "0.2.3-alpha.4";
 const OLD = "0.2.2-rc.5";
-const VERSION = "0.10.0";
+const VERSION = "0.10.1";
 
 const readText = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 const readJson = (rel) => JSON.parse(readText(rel));
