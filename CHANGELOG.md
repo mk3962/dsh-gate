@@ -8,7 +8,10 @@
 
 ### 一、宿主兼容区间收窄（单一基线）
 
-- **`dsh.engines.dsh`**：`>=0.1.7-rc.1` → `>=0.2.3-alpha.4`。宿主插件闸门优先读该字段（`@deepseek-ai/dsh-app-boot` 的 `unmetRequirements()`），因此这一处决定安装期是否被拒。
+- **`dsh.engines.dsh`**：`>=0.1.7-rc.1` → `>=0.2.3-alpha.4`。
+  > ⚠️ **机制更正（实测，2026-12-07）**：本段初版写「宿主插件闸门优先读该字段，因此这一处决定安装期是否被拒」，**与宿主实现不符**。实测 `@deepseek-ai/dsh-app-boot` 的 `unmetRequirements()` 只认**顶层** `engines.dsh`；该字段不存在时才回落到 `peerDependencies` 里的 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` 区间。dsh-gate 把 `engines.dsh` 声明在 `dsh` 键**之下**（`package.json` 的 `dsh.engines.dsh`），宿主不读这一处。
+  > **0.10.0 在旧宿主上被拒的实际理由是 `peerDependencies["@deepseek-ai/dsh-tools"]` 的区间**：用宿主自己的导出实跑 `evaluatePluginCompatibility(manifest, {}, '0.2.2-rc.5')` 得到 `requirements: { "@deepseek-ai/dsh-tools": ">=0.2.3-alpha.4" }`、`exempted: false`；换成 `'0.2.3-alpha.4'` 则返回 `undefined`（放行）。
+  > 是否把声明迁到顶层 `engines.dsh` 需先核对宿主约定的字段层级，**本版本不擅自改动**，此处只记录事实（⚠️ 待确认）。本条区间写法本身与「单一基线」一致，仍然保留。
 - **`peerDependencies["@deepseek-ai/dsh-tools"]`**：`^0.1.7-rc.1 || ^0.2.0-rc.1` → `>=0.2.3-alpha.4`。旧写法是双区间，且两个上界都停在预发行行内——semver 的预发行区间不跨 `x.y.z` 行，导致 `0.2.3-alpha.4` 与 `0.2.2-rc.5` 双双判定为不满足。
 - **不保留兼容分支**：不添加 `||` 兜底、不添加运行时版本嗅探、不为旧宿主保留功能降级路径；版本不匹配在安装期即失败，而不是在运行期表现为功能缺失。
 
@@ -25,6 +28,19 @@
 - `test/seams/s4-frontend-v2.test.mjs` 的面板版本断言同步为 `0.10.0`（版本漏改即红）。
 - `docs/ARCHITECTURE.md` 标题、导语与模块清单标题统一标注 0.10.0，并注明唯一支持基线为 DSH `0.2.3-alpha.4`。
 - `test/compat-range.test.mjs` 增补「版本锚点四处同源」断言，防止后续只改其中一处。
+
+### 三点五、接管宿主重复提醒（票 10 · 路径 A）
+
+- **问题**：gate 自己的重复调用提醒与宿主 `@deepseek-ai/dsh-repeat-tool-reminder` 的提醒**同事件、同数组**（都往 `tools/post-execute` 下游决策的 `additionalContexts` 里折），两套监听器同时挂 = 每条提醒发两次。此前靠 profile 的 `cordis.patch.yml` 停用宿主那一行（`- id: repeat-tool-reminder / disabled: true`）绕开，代价是 profile 重建就丢、外部写入可能冲掉。
+- **做法**：在 gate 已挂的 `tools/post-execute` 链的**下游决策折返处**（`next()` 返回之后、汇总回填之前）对 `downstream.additionalContexts` 逐项判定，过滤掉宿主注入的重复提醒条目。不新增监听点、不调整挂载顺序、不改工具执行主路径。
+- **宿主 kind 识别收口在 `lib/host-adapter.js`**（`isHostRepeatReminder`）：领域层（`lib/guardrail.js`）只看到「这是不是宿主重复提醒」这一布尔判定，不出现宿主 kind 字面量。
+- **开关沿用既有的 `repeatGuard.enabled`**：不新增策略字段、不引入三态语义。为 `true` 时抑制宿主提醒；`false` 或字段缺失时宿主提醒照常下发。
+- **热生效**：开关每次事件现读 `policy.repeatGuard`（与 C38 同源），面板一保存下一次调用即按新值判定，不需要重挂插件或重启。
+- **fail-open**：kind 缺失、取值认不出、条目形状不符、下游上下文数组探测结果未知 —— 一律原样放行，不删除任何条目。宁可漏去重（表现为双提醒），绝不可误删上下文。
+- **能力探测只探一次并缓存**（成功失败都缓存），热路径不重复探测；探测计数可由 `contextSurfaceProbeCount()` 观测。
+- **全覆盖**：accept 与 block 两种下游决策变体都在折返结果上统一过滤，避免漏一处成双提醒；gate 自己的提醒与其它所有条目顺序不变。
+- **测试**：加在既有 `test/guardrail.test.mjs` 接缝（不新建接缝），覆盖双提醒、开关关闭、kind 认不出、位置无关（含 block 变体）、探测只一次五组用例。
+- **配套文档更正**：`lib/host-adapter.js` 与 `lib/tail.js` 的契约错文案此前把 **gate 版本**（0.10.0）写进了**宿主版本**描述，现改为只描述宿主版本（DSH `0.2.3-alpha.4`）。
 
 ### 四、兼容性与回退
 
@@ -628,7 +644,7 @@ gate 的升级修复改为**先在 WSL 里的 dsh 完成验收、通过后才推
 - **测试**：`test/guardrail.test.mjs` 8 → 10 组（新增「抖动不白拿提醒」「`repeatGuard` 走保存/规范化/解析全链不丢」），
   转发用例新增两个按真实形状写的监听者（读 `exec.signal.aborted` / 排在后面的激活门），
   `test/host.mjs` 把监听者异常记进 `emittedErrors` 供断言；`policy` / `mcp-int` 的键表断言同步。
-- **注意**：护栏配置在挂载时读一次 —— **面板/文件改 `repeatGuard` 后要重启 DSH 才生效**（与 `gate.json` 其它键一致）。
+- **注意**：护栏配置**每次工具事件现读**（C38 热生效）—— 面板保存或直接改 `gate.json` 后，**下一次工具调用即按新配置判定，不需要重启 DSH**。此处早先写作「挂载时读一次、改完要重启」，与 `lib/guardrail.js` 的 `configNow()` 实现相反，已更正。
 
 ### Changed — PTC 目录的用法句按会话模式分叉（`lib/catalog.js`）
 
