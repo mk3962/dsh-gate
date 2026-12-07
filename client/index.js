@@ -589,7 +589,7 @@ window.__ModuleLoader__.load({
         protected: [],
         skills: { takeover: true, off: [], imports: [] },
         mcp: { servers: {} },
-        repeatGuard: { enabled: true, windowSize: 10, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] },
+        repeatGuard: { enabled: false, windowSize: 20, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] },
       });
 
       const state = {
@@ -1053,7 +1053,7 @@ window.__ModuleLoader__.load({
         if (!isObject(content.defaults)) content.defaults = {};
         if (!isObject(content.skills)) content.skills = { takeover: true, off: [], imports: [] };
         if (!isObject(content.catalog)) content.catalog = { groupByPlugin: true, maxDescriptionLength: 64 };
-        if (!isObject(content.repeatGuard)) content.repeatGuard = { enabled: true, windowSize: 10, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] };
+        if (!isObject(content.repeatGuard)) content.repeatGuard = { enabled: false, windowSize: 20, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] };
         const snapshot = policySnapshot();
         if (snapshot.enabled !== undefined) content.enabled = snapshot.enabled === true;
         const capIds = Object.keys(snapshot.caps);
@@ -3977,7 +3977,7 @@ window.__ModuleLoader__.load({
           argsPreview: parseArgs(view.mcpDraft.args),
           jsonParsed: parseText(view.jsonText),
           jsonDiff: model && view.jsonDirty === true && parseText(view.jsonText).ok ? projection.diffPolicies(policyContent, parseText(view.jsonText).value) : null,
-          guard: Object.assign({ enabled: true, windowSize: 10, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] }, isObject(policyContent.repeatGuard) ? policyContent.repeatGuard : {}, draftSnapshot.guardrail),
+          guard: Object.assign({ enabled: false, windowSize: 20, windowThreshold: 3, maxRemindersPerEpisode: 1, argumentsPreviewChars: 400, exclude: [] }, isObject(policyContent.repeatGuard) ? policyContent.repeatGuard : {}, draftSnapshot.guardrail),
           catalog: Object.assign({ groupByPlugin: true, maxDescriptionLength: 64, skillGroups: false }, isObject(policyContent.catalog) ? policyContent.catalog : {}, draftSnapshot.catalog),
           autoRefresh: { enabled: view.autoInterval !== 0, interval: view.autoInterval === 0 ? 30 : view.autoInterval },
           autoDecision: runtime.autoRefreshDecision({ enabled: view.autoInterval !== 0, intervalMs: view.autoInterval === 0 ? 30 : view.autoInterval, dirtyCount: summary.total, writing: snapshot.writingActive, visible: true }),

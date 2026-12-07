@@ -309,7 +309,15 @@ test("S4 · client 内置 repeatGuard 默认只用服务端实名（退役字段
       assert.equal(retired.includes(key), false, "退役字段名「" + key + "」不得再出现在 client 内置默认里");
     }
     assert.deepEqual([...new Set(keys)].sort(), serverKeys, "内置默认的键集必须与服务端实名逐一相同：" + match[0]);
+    // 值也必须跟服务端 fallback 走：护栏默认**关**（两套监听器同时挂会双提醒），
+    // windowSize 默认 20（历史遗留的 10 是另一套默认，改它等于悄悄收紧窗口）。
+    assert.equal(/\benabled: false\b/.test(match[0]), true, "client 内置默认的 enabled 必须为 false（与服务端 fallback 一致）：" + match[0]);
+    assert.equal(/\bwindowSize: 20\b/.test(match[0]), true, "client 内置默认的 windowSize 必须为 20（服务端 fallback）：" + match[0]);
   }
+  // 值也要对着服务端的真实产出比一遍，避免「两边都写死同一个错值」式的假绿。
+  const serverFallback = normalizeRepeatGuardConfig(undefined);
+  assert.equal(serverFallback.enabled, false, "服务端 repeatGuard 默认必须是关的（0.5.3 以来的设计）");
+  assert.equal(serverFallback.windowSize, 20, "服务端 windowSize 默认 20");
   // 这里锁的是静态源码文本，改回退役名必然命中上面的断言（不依赖运行时是否走到）。
 });
 

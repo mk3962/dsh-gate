@@ -241,6 +241,14 @@ function latestInput(ctx, ariaLabel) {
   return null;
 }
 
+/** 最新的开关 props：fixture 改动会让面板多渲染几轮，captured[0] 可能是过期的那一轮。 */
+function latestSwitch(ctx, ariaLabel) {
+  for (let index = ctx.captured.length - 1; index >= 0; index -= 1) {
+    if (ctx.captured[index]["aria-label"] === ariaLabel) return ctx.captured[index];
+  }
+  return null;
+}
+
 function latestSelect(ctx, ariaLabel) {
   for (let index = ctx.selects.length - 1; index >= 0; index -= 1) {
     const props = ctx.selects[index].props;
@@ -1154,7 +1162,7 @@ test("S4G-20 面板订阅草稿仓：开关改动立即反映到保存栏与摘�
   const T = ctx.hook.text;
   assert.equal(ctx.mounted.text.indexOf(T["save.noChanges"]) >= 0, true, "初始不得有待保存改动");
 
-  const guardSwitch = ctx.captured.filter((props) => props["aria-label"] === T["settings.guardEnabled"])[0];
+  const guardSwitch = latestSwitch(ctx, T["settings.guardEnabled"]);
   assert.ok(guardSwitch && typeof guardSwitch.onClick === "function", "高级页必须有启用护栏开关");
   guardSwitch.onClick();
   await ctx.mounted.settle();
@@ -1189,7 +1197,7 @@ test("S4G-21 409 冲突弹窗：Escape 关闭、先看差异、覆盖服务端�
   transportRef = ctx.transport;
   const T = ctx.hook.text;
 
-  const guardSwitch = ctx.captured.filter((props) => props["aria-label"] === T["settings.guardEnabled"])[0];
+  const guardSwitch = latestSwitch(ctx, T["settings.guardEnabled"]);
   assert.ok(guardSwitch && typeof guardSwitch.onClick === "function");
   guardSwitch.onClick();
   await ctx.mounted.settle();

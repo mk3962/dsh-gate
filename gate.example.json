@@ -62,7 +62,7 @@
     "servers": {}
   },
   "repeatGuard": {
-    "enabled": true,
+    "enabled": false,
     "windowSize": 20,
     "windowThreshold": 3,
     "maxRemindersPerEpisode": 2,
