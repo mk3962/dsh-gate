@@ -437,6 +437,35 @@ const ENABLED = { enabled: true };
     ? decision.additionalContexts.map((message) => (message && message.source ? message.source.kind : undefined))
     : []);
 
+  /**
+   * 真机形态：**宿主监听器先注册**（profile 的 bundles 是 [dsh-base, dsh-headless, dsh-gate]，
+   * dsh-base 里的 repeat-tool-reminder 先加载先注册）。
+   *
+   * 洋葱模型下先注册的在**外层**、最后返回：宿主在外层 prepend 时，
+   * 内层的 gate 早已经返回完毕 —— 所以「gate 挂载之后再挂 injector」永远测不出这个 bug
+   * （那是宿主在内层，条目创建早于 gate 折返）。这条用例在 prepend 修复前必红。
+   */
+  const makeHostFirstRig = (repeatGuard) => {
+    const host = makeHost({ names: ["pwsh", "read", "job_output", "wait_agent", "todo_write", "skill"] });
+    const policy = resolvePolicy({ version: 3, repeatGuard }, { logger: host.logger, dshHome: tmp() });
+    // 先挂宿主（模拟 dsh-base 先加载），再挂 gate。
+    host.rootCtx.on("tools/post-execute", async (exec, result, next) => {
+      const downstream = await next();
+      const prior = Array.isArray(downstream && downstream.additionalContexts) ? downstream.additionalContexts : [];
+      return { ...downstream, additionalContexts: [hostReminder("outer"), ...prior] };
+    });
+    const dispose = mountRepeatGuard({ ctx: host.rootCtx, policy, logger: host.logger });
+    return {
+      host,
+      policy,
+      dispose,
+      async run(name, args, text, isError) {
+        const decision = await host.postExecute(execOf(name, args, host.agent), resultOf(text === undefined ? "SAME" : text, isError));
+        return { decision, notice: noticeOf(decision) };
+      },
+    };
+  };
+
   // 1) 双提醒：gate 与宿主各一条同类提醒 ⇒ 最终只下发一条，且保留的是 gate 自己的那条。
   {
     const rig = makeRig(ENABLED);
@@ -449,6 +478,19 @@ const ENABLED = { enabled: true };
     assert.equal(kindsOf(third.decision).filter((kind) => kind === REPEAT_GUARD_KIND).length, 1, "gate 提醒恰好一条");
     assert.equal(kindsOf(third.decision).includes(HOST_KIND), false, "宿主重复提醒必须被抑制（否则就是双提醒）");
     assert.equal(third.decision.additionalContexts.length, 1, "最终只下发一条提醒，实际：" + JSON.stringify(kindsOf(third.decision)));
+    rig.dispose();
+  }
+
+  // 1b) 真机顺序（宿主先注册在外层）：接管必须仍然生效 —— 这是 prepen 修复前会红的那条。
+  {
+    const rig = makeHostFirstRig(ENABLED);
+    const args = { command: "git status" };
+    await rig.run("pwsh", args);
+    await rig.run("pwsh", args);
+    const third = await rig.run("pwsh", args);
+    assert.ok(third.notice !== undefined, "gate 自己的提醒必须仍然下发（真机顺序）");
+    assert.equal(kindsOf(third.decision).includes(HOST_KIND), false, "宿主监听器在外层时，宿主重复提醒同样必须被抑制");
+    assert.deepEqual(kindsOf(third.decision), [REPEAT_GUARD_KIND], "最终只下发 gate 那一条，实际：" + JSON.stringify(kindsOf(third.decision)));
     rig.dispose();
   }
 
