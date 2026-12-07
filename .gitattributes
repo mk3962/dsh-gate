@@ -12,5 +12,8 @@
 *.ico binary
 *.tgz binary
 
-# PowerShell 脚本必须 UTF-8 with BOM 且行尾 CRLF（Windows PowerShell 5.1 兼容）
-*.ps1 text eol=crlf
+# Windows 脚本族必须 CRLF：PowerShell（5.1 兼容 + G90.3 要求 BOM）与批处理（G86 断言全 CRLF）
+*.ps1  text eol=crlf
+*.psm1 text eol=crlf
+*.cmd  text eol=crlf
+*.bat  text eol=crlf
